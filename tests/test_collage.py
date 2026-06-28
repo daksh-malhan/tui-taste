@@ -12,7 +12,7 @@ import pytest
 from tui_taste.__main__ import build_app
 from tui_taste.app import TuiTasteApp
 from tui_taste.box import box_rect, box_width
-from tui_taste.collage import Collage, add_collage, load_collages
+from tui_taste.collage import Collage, load_collages
 from tui_taste.layout import Layout
 
 
@@ -66,61 +66,20 @@ def test_load_duplicate_names_first_kept(tmp_path):
     assert [c.folder for c in out] == [os.path.join(str(tmp_path), "1")]
 
 
-def test_add_collage_creates_missing_manifest(tmp_path):
-    path = tmp_path / "collages.json"
-    assert add_collage(str(path), "new", "collages_data/new") is True
-    assert json.loads(path.read_text()) == [{"name": "new", "folder": "collages_data/new"}]
-
-
-def test_add_collage_appends_to_existing_manifest(tmp_path):
-    path = _write(tmp_path, [{"name": "a", "folder": "one"}])
-    assert add_collage(path, "b", "two") is True
-    assert json.loads(open(path, encoding="utf-8").read()) == [
-        {"name": "a", "folder": "one"},
-        {"name": "b", "folder": "two"},
-    ]
-
-
-def test_add_collage_rejects_blank_and_duplicate(tmp_path):
-    path = _write(tmp_path, [{"name": "a", "folder": "one"}])
-    before = open(path, encoding="utf-8").read()
-    assert add_collage(path, "", "two") is False
-    assert add_collage(path, "b", "") is False
-    assert add_collage(path, "a", "two") is False
-    assert add_collage(path, "../x", "two") is False
-    assert add_collage(path, "a/b", "two") is False
-    assert add_collage(path, "a\\b", "two") is False
-    assert open(path, encoding="utf-8").read() == before
-
-
-def test_add_collage_malformed_leaves_file_unchanged(tmp_path):
-    path = _write(tmp_path, "{not json")
-    before = open(path, encoding="utf-8").read()
-    assert add_collage(path, "a", "one") == "malformed"
-    assert open(path, encoding="utf-8").read() == before
-
-
-def test_add_collage_dry_run_does_not_write(tmp_path):
-    path = tmp_path / "collages.json"
-    assert add_collage(str(path), "a", "one", dry_run=True) is True
-    assert not path.exists()
-
-
 # --- build_app (-p) ---------------------------------------------------------
 
-def test_build_app_plain_loads_manifest_for_landing(tmp_path, monkeypatch):
+def test_build_app_plain_ignores_manifest(tmp_path, monkeypatch):
+    # a manifest in cwd must NOT change the plain command
     monkeypatch.chdir(tmp_path)
     _write(tmp_path, [{"name": "x", "folder": "y"}])
     app = build_app([])
-    assert app.start_on_landing is True
-    assert app.collages == [Collage("x", os.path.join(str(tmp_path), "y"))]
+    assert app.folder == "./images" and app.collages == []
 
 
 def test_build_app_p_opens_named(tmp_path):
     path = _write(tmp_path, [{"name": "uncdax", "folder": "a"},
                              {"name": "xyz", "folder": "b"}])
     app = build_app(["-p", "xyz", "--collages", path])
-    assert app.start_on_landing is False
     assert app.canvas.text == "xyz"
     assert app.folder == os.path.join(str(tmp_path), "b")
 
@@ -168,13 +127,6 @@ async def test_show_collage_switches(make_image, tmp_path):
         assert app.show_collage("xyz") is True
         await pilot.pause()
         assert app.folder == str(b) and app.canvas.text == "xyz"
-
-
-def test_register_collage_is_idempotent(tmp_path):
-    app = TuiTasteApp(collages=[Collage("a", str(tmp_path / "a"))])
-    app.register_collage(Collage("b", str(tmp_path / "b")))
-    app.register_collage(Collage("b", str(tmp_path / "other")))
-    assert [c.name for c in app.collages] == ["a", "b"]
 
 
 @pytest.mark.asyncio

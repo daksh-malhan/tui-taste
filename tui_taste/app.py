@@ -187,7 +187,6 @@ class TuiTasteApp(App):
     def __init__(self, folder: str = "./images", cell_aspect: float = 2.0,
                  seed: int | None = None, read_only: bool = False,
                  collages: list[Collage] | None = None, start: str | None = None,
-                 start_on_landing: bool = False, manifest_path: str | None = None,
                  **kwargs):
         super().__init__(**kwargs)
         self.read_only = read_only
@@ -198,8 +197,6 @@ class TuiTasteApp(App):
         self.rng = random.Random(seed)
         self.layout: Layout | None = None
         self.canvas = Canvas()
-        self.start_on_landing = start_on_landing
-        self.manifest_path = manifest_path
         # multi-page: pick the start collage (validated by build_app); single-page
         # leaves folder = arg and box text = config.TEXT (today's behavior).
         self.collages = collages or []
@@ -236,12 +233,6 @@ class TuiTasteApp(App):
         # tick the wave (and repaint) — also proves the event loop runs during
         # worker conversions (UI responsiveness, see test_threading)
         self.set_interval(STYLE_STAGGER, self._tick)
-        if self.start_on_landing:
-            from .landing import LandingScreen
-
-            self.push_screen(LandingScreen(self.manifest_path or "./collages.json",
-                                           self.collages))
-            return
         if self.canvas.size.width and self.canvas.size.height:
             self._ensure_scene(self.canvas.size.width, self.canvas.size.height)
         self._enrich_links(self.folder)  # backfill scraped info for legacy/url-only entries
@@ -357,8 +348,6 @@ class TuiTasteApp(App):
 
     # --- resize (debounced + generation-guarded) --------------------------------
     def on_resize(self, event: events.Resize) -> None:
-        if self.start_on_landing:
-            return
         w, h = event.size.width, event.size.height
         if self.layout is None:  # first real size => build the scene now
             self._ensure_scene(w, h)
@@ -403,7 +392,6 @@ class TuiTasteApp(App):
         idx = next((i for i, c in enumerate(self.collages) if c.name == name), None)
         if idx is None:
             return False
-        self.start_on_landing = False
         if idx == self._collage_idx and self.layout is not None:
             return True  # already showing it
         self._collage_idx = idx
@@ -412,13 +400,7 @@ class TuiTasteApp(App):
         self._enrich_links(self.folder)  # backfill scraped info for this collage
         return True
 
-    def register_collage(self, c: Collage) -> None:
-        if not any(existing.name == c.name for existing in self.collages):
-            self.collages.append(c)
-
     def action_refresh(self) -> None:
-        if self.start_on_landing:
-            return
         w, h = self.canvas.size.width, self.canvas.size.height
         if not (w and h):
             return
@@ -454,7 +436,7 @@ class TuiTasteApp(App):
 
     # --- add cosmos link (`w`): input box -> fetch worker -> refresh ------------
     def action_add_link(self) -> None:
-        if self.start_on_landing or self.read_only:
+        if self.read_only:
             return  # read-only mode: adding images disabled
         inp = self.query_one("#link", Input)
         inp.add_class("show")
@@ -467,10 +449,7 @@ class TuiTasteApp(App):
         self.canvas.focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id != "link":
-            return
-        event.stop()
-        if self.start_on_landing or self.read_only:
+        if self.read_only:
             return  # read-only: never fetch, even if a submit event slips through
         seen, urls = set(), []  # comma-separated, dedup duplicate links in one submit
         for u in event.value.split(","):

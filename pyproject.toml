@@ -17,7 +17,6 @@ tui-taste = "tui_taste.__main__:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["tui_taste"]
-include = ["tui_taste/assets/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

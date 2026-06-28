@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 
 from .app import TuiTasteApp
@@ -21,25 +20,22 @@ def build_app(argv: list[str]) -> TuiTasteApp:
     p.add_argument("-p", "--page", default=None,
                    help="open the named collage from the manifest (multi-page mode)")
     p.add_argument("--collages", default="./collages.json",
-                   help="collage manifest path")
+                   help="collage manifest path (only read with -p)")
     args = p.parse_args(argv)
-    manifest_path = os.path.abspath(args.collages)
-    collages = load_collages(manifest_path)
 
-    if args.page is None:
+    if args.page is None:  # plain command: collage-free, manifest never read
         return TuiTasteApp(folder=args.folder, cell_aspect=args.cell_aspect,
-                           seed=args.seed, read_only=args.read, collages=collages,
-                           start_on_landing=True, manifest_path=manifest_path)
+                           seed=args.seed, read_only=args.read)
 
     # -p NAME: manifest MUST load and contain NAME, else fail loud (no fallback).
+    collages = load_collages(args.collages)
     if not collages:
-        p.error(f"no collages loaded from {manifest_path} (missing or malformed)")
+        p.error(f"no collages loaded from {args.collages} (missing or malformed)")
     if not any(c.name == args.page for c in collages):
         names = ", ".join(c.name for c in collages)
         p.error(f"collage {args.page!r} not found; available: {names}")
     return TuiTasteApp(cell_aspect=args.cell_aspect, seed=args.seed,
-                       read_only=args.read, collages=collages, start=args.page,
-                       manifest_path=manifest_path)
+                       read_only=args.read, collages=collages, start=args.page)
 
 
 def main() -> None:
