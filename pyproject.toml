@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tui-taste"
+version = "0.1.0"
+description = "Colored ASCII-art image collage TUI"
+requires-python = ">=3.11"
+dependencies = ["textual>=0.80", "pillow>=10"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5"]
+
+[project.scripts]
+tui-taste = "tui_taste.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["tui_taste"]
+include = ["tui_taste/assets/*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100

@@ -1,0 +1,140 @@
+"""Pokémon-style info card for a scraped image: full ASCII image on the left,
+scraped details on the right (themed to the image's dominant color). The card
+opens to the side of the clicked image and stays compact."""
+
+from __future__ import annotations
+
+import webbrowser
+
+from rich.console import Group
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
+from textual import events
+from textual.screen import ModalScreen
+from textual.widgets import Static
+
+from .config import CELL_ASPECT
+from .convert import clamp_cells, dominant_color, render_cache
+from .fetch import meta_for
+
+CARD_IMG_W = 30  # image width in cells on the card
+RIGHT_PAD = 6    # right column = image width + this (a bit wider than the image)
+
+
+def _hex(rgb) -> str:
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
+def _scale(rgb, f: float):
+    return tuple(max(0, min(255, round(c * f))) for c in rgb)
+
+
+def _bright(rgb):
+    return tuple(min(255, max(c, 150)) for c in rgb)  # readable on black
+
+
+def _elem_id(url: str) -> str:
+    return url.rstrip("/").rsplit("/", 1)[-1] if url else "?"
+
+
+def _swatch(rgb) -> Text:
+    """A little 5-step palette ramp of the image color — the 'creative' flourish."""
+    t = Text()
+    for f in (0.45, 0.7, 1.0, 1.3, 1.6):
+        t.append("█", style=_hex(_bright(_scale(rgb, f)) if f >= 1 else _scale(rgb, f)))
+    return t
+
+
+def build_card(fid, meta: dict):
+    rgb = dominant_color(fid) if fid is not None else (170, 170, 170)
+    accent, head, dim = _hex(rgb), _hex(_bright(rgb)), _hex(_scale(rgb, 0.55))
+
+    # left: the full image, sized from its real aspect
+    w, h = meta.get("w"), meta.get("h")
+    numeric = isinstance(w, (int, float)) and isinstance(h, (int, float)) and w and h
+    aw = CARD_IMG_W
+    img = None
+    if fid is not None:
+        ah = round(h / w * CARD_IMG_W / CELL_ASPECT) if numeric else CARD_IMG_W
+        aw, ah = clamp_cells(CARD_IMG_W, max(1, ah))
+        img = render_cache(fid, aw, ah)
+    left = img if img is not None else Text("(image unavailable)", style="dim")
+    right_w = max(26, aw + RIGHT_PAD)
+
+    def section(title: str, body, icon: str):
+        return Panel(body, title=f"{icon} {title}", title_align="left",
+                     border_style=accent, padding=(0, 1), width=right_w)
+
+    def kv(label: str, value: str):
+        t = Text()
+        t.append(f"{label:<8}", style=f"bold {dim}")
+        t.append(value or "—", style=head)
+        return t
+
+    elem = _elem_id(meta.get("url", ""))
+    header = Group(
+        Text(f"No.{elem}", style=f"bold {head}"),
+        _swatch(rgb),
+        Rule(style=accent),
+    )
+    profile = Group(
+        kv("OT", meta.get("author", "")),
+        kv("ADDED", meta.get("date", "")),
+        kv("SIZE", f"{w}×{h} px" if numeric else ""),
+    )
+
+    sections = [header, section("PROFILE", profile, "⬡")]
+    if meta.get("tags"):
+        sections.append(section("TAGS", Text(meta["tags"], style=head), "✦"))
+    if meta.get("desc"):
+        sections.append(section("ABOUT", Text(meta["desc"]), "✎"))
+    src = meta.get("source") or meta.get("url", "")
+    sections.append(section("SOURCE", Text(src, style=head, overflow="fold"), "⌘"))
+    sections.append(Text(" [o] open   [esc] close", style="dim"))
+
+    grid = Table.grid(padding=(0, 1))
+    grid.add_column()
+    grid.add_column()
+    grid.add_row(Panel(left, border_style=accent, padding=0, width=aw + 2), Group(*sections))
+    title = meta.get("title") or "COSMOS"
+    return Panel(grid, title=f"◆ {title}", title_align="left", subtitle="COSMOS INFO",
+                 subtitle_align="right", border_style=head, padding=(1, 2), expand=False)
+
+
+class ImageCard(ModalScreen):
+    CSS = """
+    ImageCard { background: $background 30%; }
+    #card { width: auto; height: auto; }
+    """
+    BINDINGS = [("escape", "dismiss"), ("q", "dismiss"), ("o", "open"), ("enter", "open")]
+
+    def __init__(self, blob, canvas_size=None) -> None:
+        super().__init__()
+        self.blob = blob
+        self.canvas_size = canvas_size  # (w, h) of the canvas, for side placement
+        self.meta = meta_for(blob.fid.realpath) if blob.fid else {}
+        self.link = self.meta.get("url", "")
+
+    def compose(self):
+        yield Static(build_card(self.blob.fid, self.meta), id="card")
+
+    def on_mount(self) -> None:
+        # open to the side of the image: opposite horizontal half, matching vertical band
+        h, v = "center", "middle"
+        if self.canvas_size and self.blob.rect is not None:
+            cw, ch = self.canvas_size
+            r = self.blob.rect
+            h = "right" if (r.x + r.w / 2) < cw / 2 else "left"
+            cy = r.y + r.h / 2
+            v = "top" if cy < ch / 3 else "bottom" if cy > 2 * ch / 3 else "middle"
+        self.styles.align = (h, v)
+        self.query_one("#card").styles.margin = (1, 2)
+
+    def action_open(self) -> None:
+        if self.link:
+            webbrowser.open(self.link)
+
+    def on_click(self, event: events.Click) -> None:
+        self.dismiss()  # click outside the card dismisses
