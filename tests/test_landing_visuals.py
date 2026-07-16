@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from collections import Counter
 
 from tui_taste import landing as L
 from tui_taste.collage import Collage
@@ -64,3 +65,61 @@ def test_fleet_stats_empty():
     assert stats["files"] == [] and stats["latest"] is None
     assert stats["coverage"] == 0.0 and stats["recent"] == []
     assert stats["monthly"] == [0] * 12 and stats["weekly"] == [0] * 16
+
+
+def test_timeline_lines():
+    lines = L._timeline_lines([0] * 11 + [4], month=7)
+    assert len(lines) == 5 and "ACQ TIMELINE" in lines[0]
+    assert lines[1].count("█") == 1 and lines[2].count("█") == 1  # max = full 2-row bar
+    assert lines[3].rstrip().endswith("J[/]")       # July initial under current bucket
+    assert "4 acq" in lines[4]
+    ones = L._timeline_lines([1] * 12, month=1)
+    assert "█" in ones[2] and " " not in ones[2].split("]")[1][:1]  # nonzero visible
+
+
+def test_spark_and_fmt_size():
+    assert L._spark([0] * 16) == "▁" * 16            # zeros render, never blank
+    s = L._spark([0] * 15 + [5])
+    assert len(s) == 16 and s[-1] == "█"
+    assert L._fmt_size(2 * 1048576) == "2.0M"
+    assert L._fmt_size(2048) == "2K"
+    assert L._fmt_size(17) == "17B"
+
+
+def test_log_entries():
+    recent = [("zed", "alpha", 1e9), ("stem1234", "beta", 1e9 - 86400)]
+    out = L._log_entries(recent, ["ls"], rows=10)
+    assert len(out) == 3
+    assert "ls" in out[-1]                           # commands always last
+    assert "zed" in out[-2] and "alpha" in out[-2]   # newest acq just above
+    assert "stem1234"[:8] in out[0]
+    assert L._log_entries([], [], rows=5) == [f"[{L.DIM}]— nothing logged —[/]"]
+    out3 = L._log_entries(recent, ["a", "b", "c"], rows=2)
+    assert len(out3) == 2 and "c" in out3[-1]        # commands survive the trim
+
+
+def test_downlink_storage_leaders():
+    assert "no downlink data" in L._downlink_lines(None)[1]
+    assert "no downlink data" in L._downlink_lines(
+        {"mtime": 0, "size": 1, "collective": "a", "stem": "s", "meta": None})[1]
+    d = L._downlink_lines({"mtime": 0, "size": 2048, "collective": "alpha",
+                           "stem": "u1", "meta": {"author": "zed", "w": 5, "h": 6,
+                                                  "tags": "mono"}})
+    assert any("zed" in ln for ln in d) and any("5×6" in ln for ln in d)
+    assert any("mono" in ln for ln in d) and any("alpha" in ln for ln in d)
+
+    s = L._storage_lines({"alpha": 2 * 1048576, "beta": 500})
+    assert "STORAGE" in s[0] and "alpha" in s[1] and "2.0M" in s[1]  # sorted desc
+    assert "beta" in s[2] and "500B" in s[2]
+    assert "empty manifest" in L._storage_lines({})[1]
+
+    aa = L._leader_lines("TOP AUTHORS", Counter(zed=3, kay=1))
+    assert "TOP AUTHORS" in aa[0] and "zed" in aa[1] and "3" in aa[1]
+    assert "no downlink data" in L._leader_lines("TAG SCAN", Counter())[1]
+
+
+def test_builders_escape_markup(tmp_path):
+    # a '[' in user data must not leak as live Rich markup
+    hostile = Counter({"[red]x": 1})
+    line = L._leader_lines("TAG SCAN", hostile)[1]
+    assert "[red]" not in line.replace("\\[red]", "")

@@ -39,6 +39,7 @@ import webbrowser
 from collections import Counter
 from datetime import date
 
+from rich.markup import escape
 from rich.style import Style
 from rich.text import Text
 from textual import events
@@ -218,6 +219,103 @@ def _fleet_stats(collages: list[Collage]) -> dict:
             "coverage": linked / len(files) if files else 0.0,
             "recent30": recent30, "sizes": sizes, "authors": authors,
             "tags": tags, "latest": latest, "recent": recent}
+
+
+_BARS = " ▁▂▃▄▅▆▇█"  # eighth-block ramp; index 0 is blank
+
+
+def _sect(title: str) -> str:
+    """`──[ TITLE ]── ‹` section header — same shape as the FLIGHT LOG band."""
+    return f"[{DIM}]──[/][{PRIME}]\\[ {title} ][/][{DIM}]──[/] [{PRIME}]‹[/]"
+
+
+def _fmt_size(b: int) -> str:
+    if b >= 1 << 20:
+        return f"{b / (1 << 20):.1f}M"
+    if b >= 1 << 10:
+        return f"{b // (1 << 10)}K"
+    return f"{b}B"
+
+
+def _spark(weekly: list[int]) -> str:
+    """16-week activity sparkline; zero weeks still show a baseline ▁."""
+    mx = max(weekly) or 1
+    return "".join(_BARS[1 + round(7 * v / mx)] for v in weekly)
+
+
+def _timeline_lines(monthly: list[int], month: int) -> list[str]:
+    """12-month acquisition bar chart: two stacked rows of eighth-blocks
+    (16 levels) over a month-initial ruler. `month` is the current calendar
+    month 1-12 and lands in the rightmost column."""
+    mx = max(monthly) or 1
+    top = bot = ""
+    for v in monthly:
+        lvl = max(1, round(16 * v / mx)) if v else 0  # nonzero is always visible
+        bot += _BARS[min(8, lvl)] + " "
+        top += _BARS[max(0, lvl - 8)] + " "
+    ruler = " ".join("JFMAMJJASOND"[(month + i - 13) % 12] for i in range(1, 13))
+    return [_sect("ACQ TIMELINE"),
+            f"[{DATA}]{top.rstrip()}[/]",
+            f"[{PRIME}]{bot.rstrip()}[/]",
+            f"[{DIM}]{ruler}[/]",
+            f"[{FAINT}]12 mo · {sum(monthly)} acq[/]"]
+
+
+def _log_entries(recent: list[tuple[str, str, float]], history: list[str],
+                 rows: int) -> list[str]:
+    """Flight-log body: real acquisitions oldest-first, then session commands,
+    trimmed to the last `rows` so commands always survive the cut."""
+    entries = [f"[{DATA}]›[/] [{DIM}]{escape(str(who)[:10])} → {escape(coll[:8])} · "
+               f"{time.strftime('%b %d', time.localtime(mt)).lower()}[/]"
+               for who, coll, mt in reversed(recent)]
+    entries += [f"[{DATA}]›[/] [{DIM}]{escape(h[:24])}[/]" for h in history]
+    return entries[-rows:] or [f"[{DIM}]— nothing logged —[/]"]
+
+
+def _downlink_lines(latest: dict | None) -> list[str]:
+    """LAST DOWNLINK: the newest image's scraped metadata."""
+    lines = [_sect("LAST DOWNLINK")]
+    if not latest or not latest["meta"]:
+        lines.append(f"[{DIM}]— no downlink data —[/]")
+        return lines
+    m = latest["meta"]
+    who = escape(str(m.get("author") or latest["stem"])[:18])
+    when = time.strftime("%b %d", time.localtime(latest["mtime"])).lower()
+    lines.append(f"[{DATA}]{who}[/] [{DIM}]· {when}[/]")
+    dims = f"{m['w']}×{m['h']} · " if m.get("w") and m.get("h") else ""
+    lines.append(f"[{DIM}]{dims}{_fmt_size(latest['size'])}[/]")
+    if m.get("tags"):
+        lines.append(f"[{FAINT}]{escape(str(m['tags'])[:24])}[/]")
+    lines.append(f"[{DIM}]→[/] [{DATA}]{escape(latest['collective'][:20])}[/]")
+    return lines
+
+
+def _storage_lines(sizes: dict[str, int]) -> list[str]:
+    """STORAGE: disk use per collective, top 5, bars scaled to the largest."""
+    lines = [_sect("STORAGE")]
+    if not sizes:
+        lines.append(f"[{DIM}]— empty manifest —[/]")
+        return lines
+    ranked = sorted(sizes.items(), key=lambda kv: -kv[1])[:5]
+    mx = max(b for _, b in ranked) or 1
+    for name, b in ranked:
+        fill = round(6 * b / mx)
+        bar = f"[{PRIME}]{'█' * fill}[/][{FAINT}]{'░' * (6 - fill)}[/]"
+        lines.append(f"[{DATA}]{escape(f'{name[:9]:<9}')}[/] {bar} [{DATA}]{_fmt_size(b)}[/]")
+    return lines
+
+
+def _leader_lines(title: str, counter: Counter) -> list[str]:
+    """Dotted leaderboard (TOP AUTHORS / TAG SCAN): top 4 with counts."""
+    lines = [_sect(title)]
+    if not counter:
+        lines.append(f"[{DIM}]— no downlink data —[/]")
+        return lines
+    for name, n in counter.most_common(4):
+        label = escape(str(name)[:16])
+        dots = "·" * max(2, 20 - len(label) - len(str(n)))
+        lines.append(f"[{PRIME}]▸[/] [{DATA}]{label}[/] [{DIM}]{dots}[/] [{DATA}]{n}[/]")
+    return lines
 
 
 def _weighted(rng: random.Random, pairs: list[tuple[str, int]]) -> str:
