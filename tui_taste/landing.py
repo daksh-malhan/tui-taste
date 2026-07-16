@@ -778,22 +778,28 @@ class LandingScreen(Screen):
         return "\n".join(_timeline_lines(self._fleet()["monthly"], date.today().month))
 
     def _systems_markup(self) -> str:
-        """The OpenVMS gauge stack: bar instruments over dotted telemetry."""
+        """The OpenVMS gauge stack, now on real telemetry: SIG = links.json
+        coverage, THM = 30-day acquisition activity, TRC = 16-week sparkline.
+        Below, data blocks fill the dead middle in priority order and drop
+        lowest-first when the terminal is short. PWR alone stays flavor."""
         cols = self.app.collages
-        total = sum(_count_images(c.folder) for c in cols)
+        stats = self._fleet()
+        total = len(stats["files"])
         user = cols[-1].name if cols else "unregistered"
         uplink = "READ-ONLY" if self.app.read_only else "LIVE"
-        rng = random.Random(self._seed ^ 0xCAFE)
+        act = stats["recent30"] / total if total else 0.0
+        gauges = [
+            ("PWR", self._pwr, "28.0V"),
+            ("SIG", stats["coverage"], f"{round(stats['coverage'] * 100)}%"),
+            ("THM", act, f"{stats['recent30']}/30d"),
+        ]
         lines = []
-        gauges = [("PWR", self._pwr, "28.0V"), ("SIG", 0.7, None), ("THM", 0.5, None)]
         for label, frac, value in gauges:
-            fill = round(10 * frac)
-            value = value or f"{round(frac * 100)}%"
+            fill = round(10 * max(0.0, min(1.0, frac)))
             lines.append(f"[{DIM}]{label}[/] [{PRIME}]{'█' * fill}[/]"
                          f"[{FAINT}]{'░' * (10 - fill)}[/] [{DATA}]{value}[/]")
         lines.append(f"[{FAINT}]    0····50····100[/]")
-        wave = "".join(rng.choice("▁▂▃▄▅▆▇") for _ in range(16))
-        lines.append(f"[{DIM}]TRC[/] [{DATA}]{wave}[/] [{DIM}]‹[/]")
+        lines.append(f"[{DIM}]TRC[/] [{DATA}]{_spark(stats['weekly'])}[/] [{DIM}]‹[/]")
         lines.append("")
         for label, value in (("BODIES", len(cols)), ("OBJECTS", total),
                              ("UPLINK", uplink), ("USER", user),
@@ -802,6 +808,17 @@ class LandingScreen(Screen):
             lines.append(f"[{DIM}]{label} {dots}[/] [{DATA}]{value}[/]")
         lines.append("")
         lines.append(f"[{PRIME}]‹‹‹[/] [{DIM}]TELEMETRY LOCK[/]")
+        # chrome outside this widget ≈ 24 rows (top band, borders, banner,
+        # command bay, footer) — verified visually; adjust there, not here
+        budget = self.size.height - 24 - len(lines)
+        for block in (_downlink_lines(stats["latest"]),
+                      _storage_lines(stats["sizes"]),
+                      _leader_lines("TOP AUTHORS", stats["authors"]),
+                      _leader_lines("TAG SCAN", stats["tags"])):
+            if budget < len(block) + 1:
+                break
+            lines += [""] + block
+            budget -= len(block) + 1
         return "\n".join(lines)
 
     def _render_flair(self) -> None:

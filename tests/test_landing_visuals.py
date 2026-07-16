@@ -143,3 +143,25 @@ async def test_nav_seeded_log_and_timeline(tmp_path):
         ls._run("ls")                                # command appends after seeds
         nav = ls._nav_markup()
         assert "ls" in nav.rstrip().splitlines()[-1]
+
+
+async def test_systems_real_gauges_and_block_budget(tmp_path):
+    from tui_taste.app import TuiTasteApp
+    cols = make_fleet(tmp_path)
+
+    app = TuiTasteApp(collages=cols, start_on_landing=True,
+                      manifest_path=str(tmp_path / "m.json"), seed=0)
+    async with app.run_test(size=(120, 60)):
+        text = app.screen._systems_markup()
+        assert "50%" in text                          # SIG = coverage 2/4
+        assert "2/30d" in text                        # THM value
+        for block in ("LAST DOWNLINK", "STORAGE", "TOP AUTHORS", "TAG SCAN"):
+            assert block in text                      # tall screen: all blocks fit
+        assert "zed" in text and "alpha" in text
+
+    app2 = TuiTasteApp(collages=cols, start_on_landing=True,
+                       manifest_path=str(tmp_path / "m.json"), seed=0)
+    async with app2.run_test(size=(120, 45)):
+        text = app2.screen._systems_markup()
+        assert "LAST DOWNLINK" in text                # highest priority survives
+        assert "TAG SCAN" not in text                 # lowest priority dropped
