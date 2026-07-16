@@ -651,12 +651,10 @@ class LandingScreen(Screen):
         self._seed = random.randrange(1 << 30)  # stable sky for this screen
         self._session = f"{random.randrange(16 ** 3):03X}"  # cosmetic session id
         rng = random.Random(self._seed)
-        # cosmetic instrument gauges, fixed per launch: (label, fill 0..1, value)
-        self._gauges = [
-            ("PWR", rng.uniform(0.78, 0.96), "28.0V"),
-            ("SIG", rng.uniform(0.55, 0.9), None),
-            ("THM", rng.uniform(0.35, 0.7), None),
-        ]
+        # PWR stays cosmetic flavor (the bus never browns out); SIG/THM/TRC are
+        # computed from real fleet stats in _systems_markup.
+        self._pwr = rng.uniform(0.78, 0.96)
+        self._stats: dict | None = None  # _fleet_stats cache; _refresh invalidates
         self._narrow = False  # compact top band active (set by _fit)
         self._phase = 0.0  # orbital time (radians) — advanced by the deck timer
         self._pitch = 0.0  # camera tilt; 0 = top-down plot
@@ -669,7 +667,7 @@ class LandingScreen(Screen):
             with Horizontal(id="deck"):
                 with Vertical(id="navpanel"):
                     yield Static(self._nav_markup(), id="nav")
-                    yield Static(self._scan_markup(), id="navdeco")
+                    yield Static(self._deco_markup(), id="navdeco")
                 yield _Starfield(id="flair")
                 with Vertical(id="systems"):
                     yield Static(self._systems_markup(), id="sysdata")
@@ -724,6 +722,9 @@ class LandingScreen(Screen):
         self.query_one("#topband", Static).update(self._topband_markup())
         self.query_one("#footchips", Static).update(
             FOOTER_SHORT if width < FOOTER_FULL_W + 30 else FOOTER_FULL)
+        # height-aware panels re-render from the CACHED stats — no disk pass here
+        self.query_one("#nav", Static).update(self._nav_markup())
+        self.query_one("#sysdata", Static).update(self._systems_markup())
         # re-plot the orbital field to the flair's NEW visible size — after this
         # layout pass settles, so content_size is current.
         self.call_after_refresh(self._render_flair)
@@ -764,39 +765,17 @@ class LandingScreen(Screen):
         else:
             lines.append(f"[{DIM}]none yet — type[/] [{PRIME}]new <name>[/]")
         lines.append("")
-        lines.append(f"[{DIM}]──[/][{PRIME}]\\[ FLIGHT LOG ][/][{DIM}]──[/] [{PRIME}]‹[/]")
-        if self.history:
-            for h in self.history[-4:]:
-                lines.append(f"[{DATA}]›[/] [{DIM}]{h}[/]")
-        else:
-            lines.append(f"[{DIM}]— nothing logged —[/]")
+        lines.append(_sect("FLIGHT LOG"))
+        # height-aware body: screen rows minus registry rows and fixed chrome
+        # (top band + panel borders + timeline deco + command bay + footer ≈ 15)
+        rows = max(4, min(30, self.size.height - len(cols) - 15))
+        lines += _log_entries(self._fleet()["recent"], self.history, rows)
         return "\n".join(lines)
 
-    def _scan_markup(self) -> str:
-        """Dead-space filler under the registry: a faint sector-scan dot grid
-        with a crosshair + blip, over a hex telemetry dump (the biomech
-        reference's chart-and-hex-log corner). Pure decor, deterministic."""
-        rng = random.Random(self._seed ^ 0xBEEF)
-        rows, cols = 4, 21
-        cross = (rng.randrange(rows), rng.randrange(2, cols - 2, 2))
-        blip = (rng.randrange(rows), rng.randrange(2, cols - 2, 2))
-        lines = [f"[{DIM}]──[/][{PRIME}]\\[ SECTOR SCAN ][/][{DIM}]──[/] [{PRIME}]‹[/]"]
-        for r in range(rows):
-            cells = []
-            for c in range(cols):
-                if c % 2:
-                    cells.append(" ")
-                elif (r, c) == blip:
-                    cells.append(f"[{PRIME}]◉[/]")
-                elif (r, c) == cross:
-                    cells.append(f"[{DIM}]+[/]")
-                else:
-                    cells.append(f"[{FAINT}]·[/]" if rng.random() < 0.75 else " ")
-            lines.append("".join(cells))
-        for _ in range(2):
-            dump = " ".join(f"{rng.randrange(16 ** 4):04X}" for _ in range(4))
-            lines.append(f"[{FAINT}]{dump}[/]")
-        return "\n".join(lines)
+    def _deco_markup(self) -> str:
+        """Dead-space filler under the registry, now a real instrument: the
+        12-month acquisition timeline."""
+        return "\n".join(_timeline_lines(self._fleet()["monthly"], date.today().month))
 
     def _systems_markup(self) -> str:
         """The OpenVMS gauge stack: bar instruments over dotted telemetry."""
@@ -806,7 +785,8 @@ class LandingScreen(Screen):
         uplink = "READ-ONLY" if self.app.read_only else "LIVE"
         rng = random.Random(self._seed ^ 0xCAFE)
         lines = []
-        for label, frac, value in self._gauges:
+        gauges = [("PWR", self._pwr, "28.0V"), ("SIG", 0.7, None), ("THM", 0.5, None)]
+        for label, frac, value in gauges:
             fill = round(10 * frac)
             value = value or f"{round(frac * 100)}%"
             lines.append(f"[{DIM}]{label}[/] [{PRIME}]{'█' * fill}[/]"
@@ -847,9 +827,16 @@ class LandingScreen(Screen):
                 f"[{PRIME}]◐[/] [{DIM}]body to dock[/]   {hint}")
 
     # --- refresh helpers --------------------------------------------------------
+    def _fleet(self) -> dict:
+        if self._stats is None:
+            self._stats = _fleet_stats(self.app.collages)
+        return self._stats
+
     def _refresh(self) -> None:
+        self._stats = _fleet_stats(self.app.collages)
         self.query_one("#topband", Static).update(self._topband_markup())
         self.query_one("#nav", Static).update(self._nav_markup())
+        self.query_one("#navdeco", Static).update(self._deco_markup())
         self.query_one("#sysdata", Static).update(self._systems_markup())
         self._render_flair()
 

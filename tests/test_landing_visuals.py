@@ -123,3 +123,23 @@ def test_builders_escape_markup(tmp_path):
     hostile = Counter({"[red]x": 1})
     line = L._leader_lines("TAG SCAN", hostile)[1]
     assert "[red]" not in line.replace("\\[red]", "")
+
+
+async def test_nav_seeded_log_and_timeline(tmp_path):
+    from tui_taste.app import TuiTasteApp
+    cols = make_fleet(tmp_path)
+    app = TuiTasteApp(collages=cols, start_on_landing=True,
+                      manifest_path=str(tmp_path / "m.json"), seed=0)
+    async with app.run_test(size=(120, 50)):
+        ls = app.screen
+        nav = ls._nav_markup()
+        assert "FLIGHT LOG" in nav
+        assert "nothing logged" not in nav          # seeded from real acquisitions
+        assert "zed" in nav                          # author from links.json
+        assert "→ alpha" in nav
+        deco = ls._deco_markup()
+        assert "ACQ TIMELINE" in deco and "acq" in deco
+        assert "SECTOR SCAN" not in deco
+        ls._run("ls")                                # command appends after seeds
+        nav = ls._nav_markup()
+        assert "ls" in nav.rstrip().splitlines()[-1]
