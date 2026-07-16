@@ -1,0 +1,875 @@
+"""Landing page: a retrofuturistic spacecraft flight deck. Two beats —
+
+1. **BootScreen** — a mission systems-check that plays on launch: dotted-leader
+   readouts settle one-by-one ([ OK ] guidance ... ALIGNED), a progress gauge
+   fills over a scale ruler, then ALL SYSTEMS NOMINAL and it hands off to the
+   deck. Any key skips it; never shown under reduced motion / headless.
+2. **LandingScreen** — the flight deck, an instrument-panel grid modeled on 80s
+   mission consoles (OpenVMS monitor / Super Terrain 86):
+
+       NODE:TASTE   ▓ ORBITAL COMMAND · READY ▓   telemetry……
+       ┌[ NAV REGISTRY ]┐┌[ DEEP FIELD ]───────────┐┌[ SYSTEMS ]─┐
+       │ ▸ name … n obj ││   orbit rings around a  ││ PWR █████░ │
+       │ [ FLIGHT LOG ] ││   ◉ core; collectives   ││ dotted     │
+       │ › history      ││   ride the rings as     ││ telemetry  │
+       │                ││   clickable ◐ planets   ││ ┏┳┓ TASTE  │
+       └────────────────┘└─────────────────────────┘└────────────┘
+       ┌[ COMMAND ]──────────────────────────────────────────────┐
+       │ taste> _                                                │
+       └─────────────────────────────────────────────────────────┘
+                ▓OPEN▓ ▓NEW▓ ▓DEL▓ ▓LS▓ ▓RAND▓ ▓HELP▓ ▓QUIT▓
+
+   Type commands (`open`, `new`, `ls`, `rand`, `help`, `quit`); tab
+   autocompletes collective names; click a ◐ planet to open it.
+
+Palette is mono paper-ivory phosphor on pure black — one hue, hierarchy
+carried by brightness, plus inverse-video (black on ivory) chips for title
+bands and command buttons, straight from the reference imagery.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import re
+import time
+import webbrowser
+from collections import Counter
+from datetime import date
+
+from rich.style import Style
+from rich.text import Text
+from textual import events
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen, Screen
+from textual.widgets import Input, Static
+
+from .collage import Collage, add_collage, remove_collage
+from .config import SUPPORTED_EXTS
+
+# --- palette: mono paper-ivory phosphor on pure black (the DEC-VT paper-white
+# CRT look). One hue; hierarchy is brightness only. PRIME is the command/accent
+# brightness, DATA the mid-tone for names/values, BRIGHT the brightest emphasis.
+# Inverse video (black on PRIME) marks titles and buttons. -------------------
+VOID = "#000000"     # canvas black — identical to the collage canvas
+PRIME = "#f0e6c8"    # primary: panel titles, caret, prompt, ▸, planets, OK
+DATA = "#c8bc9c"     # data mid-tone: collective names, values, "LIVE"
+BRIGHT = "#fffef2"   # brightest: banner, emphasis
+PALE = "#eee8d5"     # pale body / entered text
+DIM = "#6e6650"      # faint: borders, leaders, secondary labels
+FAINT = "#39352a"    # faintest — stars, outer orbit rings
+RED = "#ff5c5c"      # CAUTION (rare, off-hue on purpose)
+CHIP = f"black on {PRIME}"  # inverse-video chip — title bands + footer buttons
+
+# "TASTE" in chunky half-block caps (~18 cols, 2 rows) — the deck's signature
+# mark, parked bottom-right like the Terrain 86 logo. Painted in two tones
+# (bright top / primary bottom) for the 80s chrome-gradient look.
+BANNER_TOP = "▀█▀ ▄▀█ █▀ ▀█▀ █▀▀"
+BANNER_BOT = " █  █▀█ ▄█  █  ██▄"
+
+
+def _chips(*labels: str) -> tuple[str, int]:
+    """A row of inverse-video command buttons (the reference footer's chunky
+    FIND/COPY/PASTE chips). Returns (markup, display_width)."""
+    markup = "  ".join(f"[{CHIP}] {c} [/]" for c in labels)
+    width = sum(len(c) + 2 for c in labels) + 2 * (len(labels) - 1)
+    return markup, width
+
+
+FOOTER_FULL, FOOTER_FULL_W = _chips("OPEN", "NEW", "DEL", "LS", "RAND", "HELP", "QUIT")
+FOOTER_SHORT, _ = _chips("OPEN", "NEW", "LS", "?", "QUIT")
+
+# responsive breakpoints (see LandingScreen._fit)
+MID = 96      # below this the SYSTEMS panel is hidden
+NARROW = 68   # below this the deck stacks vertically
+SHORT = 26    # below this vertical flourishes collapse
+
+# deep-field decor
+STAR_DENSITY = 0.055
+_STAR_GLYPHS = [("·", 40), ("˚", 16), ("⋆", 10), ("✧", 6), ("✦", 5),
+                ("◦", 6), ("•", 4)]
+_STAR_COLORS = [(FAINT, 62), (DIM, 16), (DATA, 10), (PRIME, 7), (BRIGHT, 5)]
+_RING_SCALES = (1.0, 0.66, 0.38)  # concentric orbit rings, outer → inner
+# Kepler-ish angular rates: inner rings orbit faster (v ∝ scale^-1.5)
+_RING_SPEED = tuple(s ** -1.5 for s in _RING_SCALES)
+ORBIT_FPS = 8          # deep-field animation tick rate
+ORBIT_STEP = 0.015     # radians of phase per tick (outer ring ≈ 52 s / orbit)
+SPIN_YAW = 0.12        # camera radians per a/d keypress (spin the plane)
+SPIN_PITCH = 0.12      # camera radians per w/s keypress (tilt toward edge-on)
+FLY_HINT = "w/s tilt · a/d spin · q back"
+# collision probe order for moving planets: same row first, sliding sideways,
+# then adjacent rows — deterministic, so motion stays continuous frame to frame
+_PROBES = [(dr, dc) for dr in (0, 1, -1, 2, -2)
+           for dc in (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6)]
+
+QUIPS = [  # rotating mission flavor — one picked per launch
+    "taste is just gravity for images",
+    "every image finds its orbit",
+    "collect light, arrange dust",
+    "the cosmos, but curated",
+    "pull links, paint stars",
+]
+
+SOCIALS = [
+    ("◈ instagram", "https://www.instagram.com/daksh._.malhan/"),
+    ("⌂ github", "https://github.com/daksh-malhan"),
+    ("✦ cosmos", "https://www.cosmos.so/uncdax"),
+]
+
+HELP_KEYS = f"""\
+[{CHIP}] FLIGHT MANUAL [/]
+  [{PRIME}]open <name>[/]   dock a collective (orbital body)
+  [{PRIME}]new <name>[/]    commission a new one
+  [{PRIME}]del <name>[/]    decommission (keeps images)
+  [{PRIME}]ls[/]            list orbital bodies
+  [{PRIME}]rand[/]          jump to a random one
+  [{PRIME}]help[/] / [{PRIME}]?[/]      this screen
+  [{PRIME}]quit[/]          power down
+
+[{DIM}]tab[/] autocompletes a name · [{DIM}]↵[/] executes · [{DIM}]esc[/] clears
+
+[{PRIME}]inside a collective[/]
+  [{PRIME}]r[/] rescan · [{PRIME}]w[/] add cosmos link · click image → card · [{PRIME}]q[/] undock"""
+
+
+def _count_images(folder: str) -> int:
+    try:
+        return sum(1 for f in os.listdir(folder)
+                   if os.path.splitext(f)[1].lower() in SUPPORTED_EXTS)
+    except OSError:
+        return 0
+
+
+def _fleet_stats(collages: list[Collage]) -> dict:
+    """One pass over every collective: image mtimes/sizes plus merged links.json.
+    Everything time-based derives from mtime — when the image was ACQUIRED — not
+    the artwork date scraped into links.json. Unreadable folders / malformed json
+    contribute nothing; never fatal (matches `_count_images`)."""
+    now = time.time()
+    today = date.today()
+    cur_month = today.year * 12 + today.month
+    files: list[tuple[float, int, str, str]] = []  # (mtime, size, collective, stem)
+    meta: dict[str, dict] = {}
+    sizes: dict[str, int] = {}
+    for col in collages:
+        try:
+            names = os.listdir(col.folder)
+        except OSError:
+            continue
+        total = 0
+        for fname in names:
+            stem, ext = os.path.splitext(fname)
+            if ext.lower() not in SUPPORTED_EXTS:
+                continue
+            try:
+                st = os.stat(os.path.join(col.folder, fname))
+            except OSError:
+                continue
+            files.append((st.st_mtime, st.st_size, col.name, stem))
+            total += st.st_size
+        sizes[col.name] = total
+        try:
+            with open(os.path.join(col.folder, "links.json"), encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                meta.update({k: v for k, v in data.items() if isinstance(v, dict)})
+        except (OSError, ValueError):
+            pass
+    files.sort(reverse=True)
+
+    monthly, weekly, recent30 = [0] * 12, [0] * 16, 0
+    for mtime, _, _, _ in files:
+        d = date.fromtimestamp(mtime)
+        m_idx = cur_month - (d.year * 12 + d.month)
+        if 0 <= m_idx < 12:
+            monthly[11 - m_idx] += 1
+        w_idx = int((now - mtime) // (7 * 86400))
+        if 0 <= w_idx < 16:
+            weekly[15 - w_idx] += 1
+        if now - mtime <= 30 * 86400:
+            recent30 += 1
+
+    authors: Counter[str] = Counter()
+    tags: Counter[str] = Counter()
+    linked = 0
+    for _, _, _, stem in files:
+        m = meta.get(stem)
+        if not m:
+            continue
+        linked += 1
+        if m.get("author"):
+            authors[str(m["author"])] += 1
+        for t in str(m.get("tags", "")).split(","):
+            if t := t.strip().lower():
+                tags[t] += 1
+
+    latest = None
+    if files:
+        mt, size, coll, stem = files[0]
+        latest = {"mtime": mt, "size": size, "collective": coll, "stem": stem,
+                  "meta": meta.get(stem)}
+    recent = [((meta.get(stem) or {}).get("author") or stem[:8], coll, mt)
+              for mt, _, coll, stem in files[:30]]
+    return {"files": files, "meta": meta, "monthly": monthly, "weekly": weekly,
+            "coverage": linked / len(files) if files else 0.0,
+            "recent30": recent30, "sizes": sizes, "authors": authors,
+            "tags": tags, "latest": latest, "recent": recent}
+
+
+def _weighted(rng: random.Random, pairs: list[tuple[str, int]]) -> str:
+    total = sum(w for _, w in pairs)
+    x = rng.randrange(total)
+    for item, w in pairs:
+        x -= w
+        if x < 0:
+            return item
+    return pairs[-1][0]  # pragma: no cover - unreachable, x < total
+
+
+def _orbit_field(seed: int, names: list[str], rows: int, cols: int,
+                 pitch: float = 0.0, yaw: float = 0.0, phase: float = 0.0,
+                 ) -> tuple[str, list[tuple[int, int, str, int]]]:
+    """The deck's centerpiece: a true-3D orbital plot sized to the visible
+    window. The galaxy lives in world space — star dust in a flattened unit
+    sphere, orbit rings + planets in the z=0 plane — and the camera orbits it:
+    `pitch`/`yaw` rotate the view (0/0 = the default top-down plot; pitch to
+    edge-on, past it to see the underside; yaw spins the plane). `phase` is
+    orbital time in radians: planets circle their rings at Kepler-ish per-ring
+    rates; whatever ends up behind the plane after rotation is dimmed.
+    Deterministic in `seed` so the sky holds still across repaints. Returns
+    (markup, hits) where each hit is (row, col, name, width) in field coords
+    for click-testing."""
+    rows, cols = max(3, rows), max(10, cols)
+    rng = random.Random(seed)
+    cy, cx = (rows - 1) / 2, (cols - 1) / 2
+    ry_max = max(1.0, rows / 2 - 1)
+    rx_max = min(cols / 2 - 2, ry_max * 2.6)  # ~2:1 cell aspect reads circular
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cw, sw = math.cos(yaw), math.sin(yaw)
+
+    def project(x: float, y: float, z: float) -> tuple[int, int, float]:
+        """World → screen: yaw spins the galactic plane, pitch tilts it toward
+        the viewer. Returns (row, col, depth); depth > 0 is out of the screen."""
+        x, y = x * cw - y * sw, x * sw + y * cw
+        y, z = y * cp - z * sp, y * sp + z * cp
+        return round(cy + y * ry_max), round(cx + x * rx_max), z
+
+    grid = [[" "] * cols for _ in range(rows)]
+    # star dust: fixed points in a flattened unit sphere, rotating with the view
+    for _ in range(int(rows * cols * STAR_DENSITY)):
+        while True:
+            x, y, z = rng.uniform(-1, 1), rng.uniform(-1, 1), rng.uniform(-1, 1)
+            if x * x + y * y + z * z <= 1:
+                break
+        color = _weighted(rng, _STAR_COLORS)
+        glyph = _weighted(rng, _STAR_GLYPHS)
+        r, c, _ = project(x, y, z * 0.55)
+        if 0 <= r < rows and 0 <= c < cols and grid[r][c] == " ":
+            grid[r][c] = f"[{color}]{glyph}[/]"
+
+    # rings: circles in the plane, projected point by point
+    for k, scale in enumerate(_RING_SCALES):
+        color = FAINT if k == 0 else DIM
+        steps = max(24, int(rx_max * scale * 8))
+        for step in range(steps):
+            t = 2 * math.pi * step / steps
+            r, c, _ = project(scale * math.cos(t), scale * math.sin(t), 0.0)
+            if 0 <= r < rows and 0 <= c < cols and grid[r][c] == " ":
+                grid[r][c] = f"[{color}]·[/]"
+    core_r = min(rows - 1, max(0, round(cy)))
+    core_c = min(cols - 2, max(1, round(cx)))
+    grid[core_r][core_c] = f"[{PRIME}]◉[/]"
+
+    # planets: even angular spread, rings cycled outer→inner, each orbiting at
+    # its ring's rate as `phase` advances. Behind-the-plane halves dim (at pure
+    # top-down nothing is behind, so everything is bright). Overlaps slide
+    # aside via the deterministic probe order — no rng in placement, so a
+    # planet's path is continuous frame to frame instead of hopping.
+    occupied: set[tuple[int, int]] = {(core_r, cc) for cc in range(core_c - 1, core_c + 2)}
+    hits: list[tuple[int, int, str, int]] = []
+    for i, name in enumerate(names):
+        width = 2 + len(name)  # "◐ " + name
+        if width >= cols - 2:
+            continue  # won't fit — the nav registry still lists it
+        ring = i % len(_RING_SCALES)
+        scale = _RING_SCALES[ring]
+        t = 2 * math.pi * (i / max(1, len(names))) + rng.random() + phase * _RING_SPEED[ring]
+        r0, c0, depth = project(scale * math.cos(t), scale * math.sin(t), 0.0)
+        c0 -= width // 2
+        mark, tone = (PRIME, DATA) if depth >= 0 else (DIM, DIM)
+        label = f"[{mark}]◐[/] [{tone}]{name}[/]"
+        for dr, dc in _PROBES:
+            r = min(rows - 1, max(0, r0 + dr))
+            c = min(cols - width - 1, max(1, c0 + dc))
+            span = [(r, cc) for cc in range(c - 1, c + width + 1)]
+            if any(cell in occupied for cell in span):
+                continue
+            occupied.update(span)
+            grid[r][c] = label
+            for cc in range(c + 1, c + width):  # blank the cells the label spans
+                grid[r][cc] = ""
+            hits.append((r, c, name, width))
+            break
+        # ponytail: probe exhausted (tiny panel, many names) → planet sits this
+        # frame out; the nav registry still lists it. Widen probe if it matters.
+    return "\n".join("".join(row) for row in grid), hits
+
+
+class _Social(Static):
+    """A small ASCII logo carrying an OSC 8 hyperlink; clicking opens it too."""
+
+    def __init__(self, label: str, url: str) -> None:
+        super().__init__(Text(label, style=Style(link=url, color=DIM, bold=True)))
+        self.url = url
+
+    def on_click(self) -> None:
+        webbrowser.open(self.url)  # fallback for terminals without OSC 8 click
+
+
+class _Starfield(Static):
+    """The DEEP FIELD viewport. Holds the planets' hit-boxes so a click on a
+    `◐ name` opens that collective (coords are widget-relative, so the hits
+    stored here already include the panel's border offset). Clicking empty sky
+    takes the helm instead: while focused, w/s tilts the camera from the
+    default top-down through edge-on to the underside, a/d spins the galactic
+    plane, and q/esc hands focus back to the command line. (Keys, not mouse
+    drag — terminals grab drags for text selection.)"""
+
+    can_focus = True
+
+    _KEYS = {"w": (0, -1), "s": (0, 1), "a": (-1, 0), "d": (1, 0)}  # (yaw, pitch)
+
+    def __init__(self, *, id: str) -> None:
+        super().__init__(id=id)
+        self._hits: list[tuple[int, int, str, int]] = []  # (y, x, name, width)
+
+    def set_field(self, markup: str, hits: list[tuple[int, int, str, int]]) -> None:
+        self._hits = hits
+        self.update(markup)
+
+    def on_click(self, event: events.Click) -> None:
+        for y, x, name, width in self._hits:
+            if event.y == y and x <= event.x < x + width:
+                self.screen._open(name)  # LandingScreen._open — pops to the collage
+                return
+        self.focus()  # empty sky — take the helm
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in self._KEYS:
+            dyaw, dpitch = self._KEYS[event.key]
+            self.screen._spin(dyaw * SPIN_YAW, dpitch * SPIN_PITCH)  # LandingScreen
+            event.stop()
+        elif event.key in ("q", "escape"):
+            self.screen.query_one("#cmd").focus()
+            event.stop()
+
+    def on_focus(self) -> None:
+        self.border_subtitle = FLY_HINT
+
+    def on_blur(self) -> None:
+        self.border_subtitle = f"\"{self.screen.quip}\" · click sky to fly"
+
+
+# --- boot: the mission systems-check that plays before the flight deck --------
+class BootScreen(ModalScreen):
+    """A brief Apollo-style systems check, styled after the OpenVMS monitor:
+    a node/title/mission status band, readout lines that settle one at a time,
+    a progress gauge over a scale ruler, then ALL SYSTEMS NOMINAL and it
+    dismisses to reveal the LandingScreen underneath. Any key / click skips.
+    Never mounted under reduced motion or headless (app.py gates it)."""
+
+    STEP = 0.16  # seconds between reveals
+    BAR_W = 26   # gauge width — the ruler below is built to match
+
+    CSS = f"""
+    BootScreen {{ align: center middle; background: {VOID}; }}
+    #boot {{ width: auto; height: auto; color: {PALE}; }}
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Static("", id="boot")
+
+    def on_mount(self) -> None:
+        cols = self.app.collages
+        total = sum(_count_images(c.folder) for c in cols)
+        uplink = "STANDBY" if self.app.read_only else "ACQUIRED"
+        # (label, value) readouts — cosmetic mission telemetry over real counts
+        self._lines = [
+            ("power bus", "28.0 V"),
+            ("guidance computer", "ALIGNED"),
+            ("star tracker", f"{max(len(cols), 0)} FIXES"),
+            ("cosmos uplink", uplink),
+            ("manifest", f"{len(cols)} MODULES"),
+            ("render pipeline", "TRUECOLOR"),
+        ]
+        self._mission = total
+        self._step = 0
+        # total ticks: reveal each line, then a few beats on NOMINAL before handoff
+        self._last = len(self._lines) + 4
+        self._paint()
+        self._timer = self.set_interval(self.STEP, self._advance)
+
+    def _advance(self) -> None:
+        self._step += 1
+        self._paint()
+        if self._step >= self._last:
+            self._timer.stop()
+            self.dismiss()
+
+    def _paint(self) -> None:
+        done = min(self._step, len(self._lines))
+        pct = min(100, round(100 * self._step / len(self._lines)))
+        fill = round(self.BAR_W * pct / 100)
+        bar = f"[{PRIME}]{'█' * fill}[/][{FAINT}]{'░' * (self.BAR_W - fill)}[/]"
+        # scale ruler under the gauge — 0 / 50 / 100, matching BAR_W = 26 cols
+        ruler = "0" + "·" * 10 + "50" + "·" * 10 + "100"
+        blink = "█" if self._step % 2 else " "
+
+        rows = [
+            f" [{DIM}]NODE:[/][{DATA}]TASTE[/]  "
+            f"[{CHIP}] T A S T E  F L I G H T  C O M P U T E R [/]  "
+            f"[{DIM}]AGC v0.1 · MISSION {self._mission}[/]",
+            f" [{DIM}]{'─' * 76}[/]",
+            "",
+            f"   [{PRIME}]T-00:03[/]  [{PALE}]IGNITION SEQUENCE START[/]",
+            "",
+        ]
+        for i, (label, value) in enumerate(self._lines):
+            # \[ escapes the opening bracket (Rich would otherwise eat "[ OK ]")
+            if i < done:
+                leader = "." * max(3, 26 - len(label))
+                rows.append(f"   [{PRIME}]\\[ OK ][/]  [{PALE}]{label}[/] "
+                            f"[{DIM}]{leader}[/] [{DATA}]{value}[/]")
+            elif i == done:
+                rows.append(f"   [{PRIME}]\\[ ·· ][/]  [{PALE}]{label}[/] "
+                            f"[{DIM}]{'.' * max(3, 26 - len(label))}[/] [{PRIME}]····[/]")
+            else:
+                rows.append(f"   [{DIM}]\\[    ]  {label}[/]")
+        rows.append("")
+        rows.append(f"   [{PRIME}]\\[[/]{bar}[{PRIME}]][/]  [{PRIME}]{pct:>3}%[/]")
+        rows.append(f"    [{DIM}]{ruler}[/]")
+        rows.append("")
+        if pct >= 100:
+            rows.append(f"   [{PRIME}]> ALL SYSTEMS NOMINAL[/]")
+            rows.append(f"   [{PALE}]> standby for flight deck[/] [{PRIME}]{blink}[/]")
+        else:
+            rows.append(f"   [{DIM}]> running preflight…[/] [{PRIME}]{blink}[/]")
+            rows.append("")
+        self.query_one("#boot", Static).update("\n".join(rows))
+
+    def _skip(self) -> None:
+        if getattr(self, "_timer", None):
+            self._timer.stop()
+        self.dismiss()
+
+    def on_key(self, event: events.Key) -> None:
+        event.stop()
+        self._skip()
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self._skip()
+
+
+class HelpScreen(ModalScreen):
+    CSS = f"""
+    HelpScreen {{ align: center middle; background: {VOID} 70%; }}
+    #help {{
+        width: auto; padding: 1 3;
+        border: double {PRIME}; background: {VOID};
+        border-title-color: {PRIME}; border-title-align: center;
+    }}
+    """
+    BINDINGS = [("escape", "dismiss"), ("q", "dismiss")]
+
+    def compose(self) -> ComposeResult:
+        yield Static(HELP_KEYS, id="help")
+
+    def on_mount(self) -> None:
+        self.query_one("#help").border_title = "◉ FLIGHT MANUAL"
+
+
+class LandingScreen(Screen):
+    # tab must complete a name, not move focus off the single command input
+    BINDINGS = [Binding("tab", "complete", show=False, priority=True)]
+
+    CSS = f"""
+    LandingScreen {{ background: {VOID}; }}
+
+    #root {{ width: 100%; height: 100%; padding: 0 1; background: {VOID}; }}
+
+    #topband {{ height: 1; padding: 0 1; }}
+
+    /* the deck: three bordered instrument panels side by side */
+    #deck {{ height: 1fr; }}
+    #navpanel, #flair, #systems {{
+        border: solid {DIM}; background: {VOID};
+        border-title-color: {PRIME}; border-subtitle-color: {FAINT};
+    }}
+    #navpanel {{ width: 30; height: 1fr; padding: 0 1; }}
+    #nav {{ height: 1fr; overflow-y: auto; }}
+    #navdeco {{ height: auto; }}
+    #flair {{ width: 1fr; height: 1fr; margin-left: 1; }}
+    #flair:focus {{ border: solid {PRIME}; }}
+    #systems {{ width: 30; height: 1fr; margin-left: 1; padding: 0 1; }}
+    #sysdata {{ height: 1fr; }}
+    #banner {{ height: auto; }}
+
+    /* narrow: stack the deck; the gauges give way to the sky */
+    LandingScreen.-narrow #deck {{ layout: vertical; }}
+    LandingScreen.-narrow #navpanel {{ width: 1fr; height: auto; max-height: 40%; }}
+    LandingScreen.-narrow #navdeco {{ display: none; }}
+    LandingScreen.-narrow #flair {{ width: 1fr; margin: 0; }}
+    LandingScreen.-narrow #systems {{ display: none; }}
+    LandingScreen.-mid #systems {{ display: none; }}
+
+    /* the command bay */
+    #cmdpanel {{
+        height: auto; border: solid {DIM}; background: {VOID};
+        border-title-color: {PRIME}; padding: 0 1;
+    }}
+    #promptrow {{ height: 1; }}
+    #caret {{ width: auto; color: {PRIME}; text-style: bold; }}
+    #cmd {{ width: 1fr; height: 1; border: none; background: transparent;
+            color: {PALE}; padding: 0; }}
+    #matches {{ height: 1; }}
+    LandingScreen.-short #matches {{ display: none; }}
+
+    #footer {{ height: 1; }}
+    #footchips {{ width: 1fr; text-align: center; }}
+    #footer > _Social {{ width: auto; margin-left: 2; }}
+    LandingScreen.-short #footer > _Social {{ display: none; }}
+    """
+
+    def __init__(self, manifest_path: str | None) -> None:
+        super().__init__()
+        self.manifest_path = manifest_path or "./collages.json"
+        self.history: list[str] = []
+        self.quip = random.choice(QUIPS)
+        self._seed = random.randrange(1 << 30)  # stable sky for this screen
+        self._session = f"{random.randrange(16 ** 3):03X}"  # cosmetic session id
+        rng = random.Random(self._seed)
+        # cosmetic instrument gauges, fixed per launch: (label, fill 0..1, value)
+        self._gauges = [
+            ("PWR", rng.uniform(0.78, 0.96), "28.0V"),
+            ("SIG", rng.uniform(0.55, 0.9), None),
+            ("THM", rng.uniform(0.35, 0.7), None),
+        ]
+        self._narrow = False  # compact top band active (set by _fit)
+        self._phase = 0.0  # orbital time (radians) — advanced by the deck timer
+        self._pitch = 0.0  # camera tilt; 0 = top-down plot
+        self._yaw = 0.0    # camera spin around the galaxy axis
+
+    # --- layout -----------------------------------------------------------------
+    def compose(self) -> ComposeResult:
+        with Vertical(id="root"):
+            yield Static(self._topband_markup(), id="topband")
+            with Horizontal(id="deck"):
+                with Vertical(id="navpanel"):
+                    yield Static(self._nav_markup(), id="nav")
+                    yield Static(self._scan_markup(), id="navdeco")
+                yield _Starfield(id="flair")
+                with Vertical(id="systems"):
+                    yield Static(self._systems_markup(), id="sysdata")
+                    yield Static(self._banner_markup(), id="banner")
+            with Vertical(id="cmdpanel"):
+                with Horizontal(id="promptrow"):
+                    yield Static("taste> ", id="caret")
+                    yield Input(placeholder="enter command… (try: ls)", id="cmd")
+                yield Static(self._matches_markup(""), id="matches")
+            with Horizontal(id="footer"):
+                yield Static(FOOTER_FULL, id="footchips")
+                for label, url in SOCIALS:
+                    yield _Social(label, url)
+
+    def on_mount(self) -> None:
+        self.query_one("#navpanel").border_title = "\\[ NAV REGISTRY ]"
+        flair = self.query_one("#flair")
+        flair.border_title = "\\[ DEEP FIELD ]"
+        flair.border_subtitle = f"\"{self.quip}\" · click sky to fly"
+        self.query_one("#systems").border_title = "\\[ SYSTEMS ]"
+        cmd = self.query_one("#cmdpanel")
+        cmd.border_title = "\\[ COMMAND ]"
+        cmd.border_subtitle = "↹ tab · ↵ exec · esc clear"
+        self.query_one("#cmd", Input).focus()
+        self._fit(self.size.width, self.size.height)
+        # orbit the planets — same reduced-motion / headless gate as BootScreen;
+        # screen timers stop on pop, so no leak into the collage
+        if not getattr(self.app, "is_headless", False) and \
+                getattr(self.app, "animation_level", "full") != "none":
+            self.set_interval(1 / ORBIT_FPS, self._tick_orbit)
+
+    def _tick_orbit(self) -> None:
+        self._phase += ORBIT_STEP
+        self._render_flair()
+
+    def _spin(self, dyaw: float, dpitch: float) -> None:
+        """Helm handler: orbit the camera by radians and re-plot."""
+        self._yaw += dyaw
+        self._pitch += dpitch
+        self._render_flair()
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._fit(event.size.width, event.size.height)
+
+    def _fit(self, width: int, height: int) -> None:
+        """Responsive layout: drop the SYSTEMS panel first, then stack the deck
+        vertically, then collapse the flourishes when short."""
+        self.set_class(width < MID, "-mid")
+        self.set_class(width < NARROW, "-narrow")
+        self.set_class(height < SHORT, "-short")
+        self._narrow = width < NARROW
+        self.query_one("#topband", Static).update(self._topband_markup())
+        self.query_one("#footchips", Static).update(
+            FOOTER_SHORT if width < FOOTER_FULL_W + 30 else FOOTER_FULL)
+        # re-plot the orbital field to the flair's NEW visible size — after this
+        # layout pass settles, so content_size is current.
+        self.call_after_refresh(self._render_flair)
+
+    # --- rendered fragments -----------------------------------------------------
+    def _banner_markup(self) -> str:
+        # the Terrain-86 move: logo parked bottom-right with a year chip
+        return (f"[bold {BRIGHT}]{BANNER_TOP}[/]\n"
+                f"[bold {PRIME}]{BANNER_BOT}[/]\n"
+                f"[{DIM}]cosmos collective console[/] [{CHIP}] 26 [/]")
+
+    def _topband_markup(self) -> str:
+        cols = self.app.collages
+        total = sum(_count_images(c.folder) for c in cols)
+        ready = "STANDBY" if self.app.read_only else "READY"
+        uplink = "READ-ONLY" if self.app.read_only else "LIVE"
+        dot = FAINT if self.app.read_only else PRIME
+        # OpenVMS status band: node id left, inverse-video title chip, dotted
+        # telemetry right. Narrow terminals drop the telemetry so it never wraps.
+        if self._narrow:
+            return (f"[{DIM}]NODE:[/][{DATA}]TASTE[/]  "
+                    f"[{CHIP}] {ready} [/]  [{dot}]◉[/] [{DATA}]{uplink}[/]")
+        return (f"[{DIM}]NODE:[/][{DATA}]TASTE[/]  "
+                f"[{CHIP}] ORBITAL COMMAND · {ready} [/]  "
+                f"[{DIM}]BODIES[/] [{DATA}]{len(cols)}[/] [{DIM}]· OBJECTS[/] "
+                f"[{DATA}]{total}[/] [{DIM}]· SESSION[/] [{DATA}]#{self._session}[/] "
+                f"[{DIM}]·[/] [{dot}]◉[/] [{DATA}]{uplink}[/]")
+
+    def _nav_markup(self) -> str:
+        cols = self.app.collages
+        lines = []
+        if cols:
+            for c in cols:
+                val = f"{_count_images(c.folder)} obj"
+                dots = "·" * max(2, 20 - len(c.name) - len(val))
+                lines.append(f"[{PRIME}]▸[/] [{DATA}]{c.name}[/] "
+                             f"[{DIM}]{dots}[/] [{DATA}]{val}[/]")
+        else:
+            lines.append(f"[{DIM}]none yet — type[/] [{PRIME}]new <name>[/]")
+        lines.append("")
+        lines.append(f"[{DIM}]──[/][{PRIME}]\\[ FLIGHT LOG ][/][{DIM}]──[/] [{PRIME}]‹[/]")
+        if self.history:
+            for h in self.history[-4:]:
+                lines.append(f"[{DATA}]›[/] [{DIM}]{h}[/]")
+        else:
+            lines.append(f"[{DIM}]— nothing logged —[/]")
+        return "\n".join(lines)
+
+    def _scan_markup(self) -> str:
+        """Dead-space filler under the registry: a faint sector-scan dot grid
+        with a crosshair + blip, over a hex telemetry dump (the biomech
+        reference's chart-and-hex-log corner). Pure decor, deterministic."""
+        rng = random.Random(self._seed ^ 0xBEEF)
+        rows, cols = 4, 21
+        cross = (rng.randrange(rows), rng.randrange(2, cols - 2, 2))
+        blip = (rng.randrange(rows), rng.randrange(2, cols - 2, 2))
+        lines = [f"[{DIM}]──[/][{PRIME}]\\[ SECTOR SCAN ][/][{DIM}]──[/] [{PRIME}]‹[/]"]
+        for r in range(rows):
+            cells = []
+            for c in range(cols):
+                if c % 2:
+                    cells.append(" ")
+                elif (r, c) == blip:
+                    cells.append(f"[{PRIME}]◉[/]")
+                elif (r, c) == cross:
+                    cells.append(f"[{DIM}]+[/]")
+                else:
+                    cells.append(f"[{FAINT}]·[/]" if rng.random() < 0.75 else " ")
+            lines.append("".join(cells))
+        for _ in range(2):
+            dump = " ".join(f"{rng.randrange(16 ** 4):04X}" for _ in range(4))
+            lines.append(f"[{FAINT}]{dump}[/]")
+        return "\n".join(lines)
+
+    def _systems_markup(self) -> str:
+        """The OpenVMS gauge stack: bar instruments over dotted telemetry."""
+        cols = self.app.collages
+        total = sum(_count_images(c.folder) for c in cols)
+        user = cols[-1].name if cols else "unregistered"
+        uplink = "READ-ONLY" if self.app.read_only else "LIVE"
+        rng = random.Random(self._seed ^ 0xCAFE)
+        lines = []
+        for label, frac, value in self._gauges:
+            fill = round(10 * frac)
+            value = value or f"{round(frac * 100)}%"
+            lines.append(f"[{DIM}]{label}[/] [{PRIME}]{'█' * fill}[/]"
+                         f"[{FAINT}]{'░' * (10 - fill)}[/] [{DATA}]{value}[/]")
+        lines.append(f"[{FAINT}]    0····50····100[/]")
+        wave = "".join(rng.choice("▁▂▃▄▅▆▇") for _ in range(16))
+        lines.append(f"[{DIM}]TRC[/] [{DATA}]{wave}[/] [{DIM}]‹[/]")
+        lines.append("")
+        for label, value in (("BODIES", len(cols)), ("OBJECTS", total),
+                             ("UPLINK", uplink), ("USER", user),
+                             ("ENTRY", "●●●●●●")):
+            dots = "·" * max(2, 10 - len(label))
+            lines.append(f"[{DIM}]{label} {dots}[/] [{DATA}]{value}[/]")
+        lines.append("")
+        lines.append(f"[{PRIME}]‹‹‹[/] [{DIM}]TELEMETRY LOCK[/]")
+        return "\n".join(lines)
+
+    def _render_flair(self) -> None:
+        """(Re)plot the orbital field to the flair's current visible size, every
+        collective riding a ring as a clickable planet. Hits shift by +1/+1 for
+        the panel border so they match widget-relative click coords."""
+        flair = self.query_one("#flair", _Starfield)
+        cs = flair.content_size  # visible window; 0 before first layout — fall back
+        names = [c.name for c in self.app.collages]
+        field, placements = _orbit_field(self._seed, names, cs.height or 18,
+                                         cs.width or 60, self._pitch, self._yaw,
+                                         self._phase)
+        hits = [(row + 1, col + 1, name, width) for row, col, name, width in placements]
+        flair.set_field(field, hits)
+
+    def _matches_markup(self, value: str) -> str:
+        names = self._complete_candidates(value)
+        hint = f"[{DIM}]· type[/] [{PRIME}]?[/] [{DIM}]for the flight manual[/]"
+        if names:
+            shown = "  ".join(f"[{DATA}]{n}[/]" for n in names[:6])
+            return f"[{DIM}]matches:[/] {shown}   {hint}"
+        return (f"[{DIM}]open · new · del · ls · rand — click a[/] "
+                f"[{PRIME}]◐[/] [{DIM}]body to dock[/]   {hint}")
+
+    # --- refresh helpers --------------------------------------------------------
+    def _refresh(self) -> None:
+        self.query_one("#topband", Static).update(self._topband_markup())
+        self.query_one("#nav", Static).update(self._nav_markup())
+        self.query_one("#sysdata", Static).update(self._systems_markup())
+        self._render_flair()
+
+    # --- command name completion ------------------------------------------------
+    def _complete_candidates(self, value: str) -> list[str]:
+        parts = value.strip().split(maxsplit=1)
+        if len(parts) < 1 or parts[0] not in ("open", "o", "del", "rm"):
+            return []
+        prefix = parts[1] if len(parts) == 2 else ""
+        return [c.name for c in self.app.collages if c.name.startswith(prefix)]
+
+    def action_complete(self) -> None:
+        inp = self.query_one("#cmd", Input)
+        names = self._complete_candidates(inp.value)
+        if names:
+            verb = inp.value.strip().split(maxsplit=1)[0]
+            inp.value = f"{verb} {names[0]}"
+            inp.cursor_position = len(inp.value)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.query_one("#matches", Static).update(self._matches_markup(event.value))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        value = event.value.strip()
+        self.query_one("#cmd", Input).value = ""
+        if value:
+            self._run(value)
+
+    # --- command dispatch -------------------------------------------------------
+    def _run(self, value: str) -> None:
+        self.history.append(value)
+        parts = value.split()
+        cmd, arg = parts[0].lower(), " ".join(parts[1:]).strip()
+        if cmd in ("open", "o"):
+            self._open(arg)
+        elif cmd in ("new", "n"):
+            self._create(arg)
+        elif cmd in ("del", "rm"):
+            self._delete(arg)
+        elif cmd == "ls":
+            self._refresh()  # nav registry is always shown; just re-render
+        elif cmd == "rand":
+            self._open(random.choice(self.app.collages).name
+                       if self.app.collages else "")
+        elif cmd in ("help", "?"):
+            self._help()
+        elif cmd in ("quit", "q", "exit"):
+            self.app.exit()
+        else:
+            self.app.notify(f"unknown command: {cmd} — type ? for the manual",
+                            severity="error")
+        self._refresh()  # reflect new log / telemetry
+
+    def _help(self) -> None:
+        if isinstance(self.app.screen, HelpScreen):
+            return
+        self.app.push_screen(HelpScreen())
+
+    def _open(self, name: str) -> None:
+        if not name:
+            self.app.notify("open <name> — name required", severity="error")
+            return
+        if self.app.show_collage(name):
+            self.app.pop_screen()
+        else:
+            self.app.notify(f"no orbital body named {name!r}", severity="error")
+
+    # --- NEW: fixed order — validate, folder, manifest, register, show ----------
+    def _create(self, name: str) -> None:
+        app = self.app
+        if app.read_only:
+            app.notify("read-only mode — no new collectives", severity="warning")
+            return
+        if not name or any(c.name == name for c in app.collages):
+            app.notify("blank or duplicate name", severity="error")
+            return
+        # path-traversal guard: name becomes a folder under collectives_data/, so it
+        # must be a plain identifier — no separators, no dot-segments, no drive junk.
+        if not re.fullmatch(r"[\w -]+", name) or name in (".", ".."):
+            app.notify("name must be letters, numbers, spaces, - or _",
+                       severity="error")
+            return
+        base = os.path.dirname(self.manifest_path)
+        rel = os.path.join("collectives_data", name)
+        try:  # folder BEFORE manifest: a manifest entry never points at a failed dir
+            os.makedirs(os.path.join(base, rel), exist_ok=True)
+        except OSError as e:
+            app.notify(f"could not create folder: {e}", severity="error")
+            return
+        res = add_collage(self.manifest_path, name, rel)
+        if res == "malformed":
+            app.notify("manifest is malformed — fix or remove it", severity="error")
+            return
+        if res is False:
+            app.notify("duplicate name", severity="error")
+            return
+        app.register_collage(Collage(name, os.path.join(base, rel)))
+        if app.show_collage(name):
+            app.pop_screen()
+
+    # --- DELETE: manifest entry first, then forget it in-app. Folder + images
+    # stay on disk (non-destructive — delete just unlists the collective).
+    def _delete(self, name: str) -> None:
+        app = self.app
+        if app.read_only:
+            app.notify("read-only mode — no deletes", severity="warning")
+            return
+        if not name:
+            app.notify("del <name> — name required", severity="error")
+            return
+        res = remove_collage(self.manifest_path, name)
+        if res == "malformed":
+            app.notify("manifest is malformed — fix or remove it", severity="error")
+            return
+        if res is False:
+            app.notify(f"no orbital body named {name!r}", severity="error")
+            return
+        app.unregister_collage(name)
+        app.notify(f"decommissioned {name} (folder kept on disk)")
+        self._refresh()
