@@ -10,9 +10,9 @@
        NODE:TASTE   ▓ ORBITAL COMMAND · READY ▓   telemetry……
        ┌[ NAV REGISTRY ]┐┌[ DEEP FIELD ]───────────┐┌[ SYSTEMS ]─┐
        │ ▸ name … n obj ││   orbit rings around a  ││ PWR █████░ │
-       │ [ FLIGHT LOG ] ││   ◉ core; collectives   ││ dotted     │
-       │ › history      ││   ride the rings as     ││ telemetry  │
-       │                ││   clickable ◐ planets   ││ ┏┳┓ TASTE  │
+       │ [ FLIGHT LOG ] ││   ◉ core; collectives   ││ real fleet │
+       │ › acquisitions ││   ride the rings as     ││ telemetry  │
+       │ [ACQ TIMELINE] ││   clickable ◐ planets   ││ ┏┳┓ TASTE  │
        └────────────────┘└─────────────────────────┘└────────────┘
        ┌[ COMMAND ]──────────────────────────────────────────────┐
        │ taste> _                                                │
@@ -264,10 +264,10 @@ def _timeline_lines(monthly: list[int], month: int) -> list[str]:
 def _log_entries(recent: list[tuple[str, str, float]], history: list[str],
                  rows: int) -> list[str]:
     """Flight-log body: real acquisitions oldest-first, then session commands,
-    trimmed to the last `rows` so commands always survive the cut."""
-    entries = [f"[{DATA}]›[/] [{DIM}]{escape(str(who)[:10])} → {escape(coll[:8])} · "
-               f"{time.strftime('%b %d', time.localtime(mt)).lower()}[/]"
-               for who, coll, mt in reversed(recent)]
+    trimmed to the last `rows` so commands always survive the cut. No date on
+    the line — 26 visible cols; the ACQ TIMELINE below carries the when."""
+    entries = [f"[{DATA}]›[/] [{DIM}]{escape(str(who)[:10])} → {escape(coll[:8])}[/]"
+               for who, coll, _ in reversed(recent)]
     entries += [f"[{DATA}]›[/] [{DIM}]{escape(h[:24])}[/]" for h in history]
     return entries[-rows:] or [f"[{DIM}]— nothing logged —[/]"]
 
@@ -808,9 +808,10 @@ class LandingScreen(Screen):
             lines.append(f"[{DIM}]{label} {dots}[/] [{DATA}]{value}[/]")
         lines.append("")
         lines.append(f"[{PRIME}]‹‹‹[/] [{DIM}]TELEMETRY LOCK[/]")
-        # chrome outside this widget ≈ 24 rows (top band, borders, banner,
-        # command bay, footer) — verified visually; adjust there, not here
-        budget = self.size.height - 24 - len(lines)
+        # chrome outside this widget = 12 rows (top band 1, borders 2, banner 3,
+        # command bay 4, footer 1, +1 slack) — verified against 210×55 and
+        # 120×35 pty renders; adjust here if the shell layout changes
+        budget = self.size.height - 12 - len(lines)
         for block in (_downlink_lines(stats["latest"]),
                       _storage_lines(stats["sizes"]),
                       _leader_lines("TOP AUTHORS", stats["authors"]),

@@ -161,7 +161,7 @@ async def test_systems_real_gauges_and_block_budget(tmp_path):
 
     app2 = TuiTasteApp(collages=cols, start_on_landing=True,
                        manifest_path=str(tmp_path / "m.json"), seed=0)
-    async with app2.run_test(size=(120, 45)):
+    async with app2.run_test(size=(120, 38)):
         text = app2.screen._systems_markup()
         assert "LAST DOWNLINK" in text                # highest priority survives
         assert "TAG SCAN" not in text                 # lowest priority dropped
