@@ -34,7 +34,8 @@ full-screen canvas, with a wave-animated center text box on top. The pipeline is
 ### Single-canvas render model
 `app.py` has ONE `Canvas` widget; **paint order is z-order**. Per frame it composites in
 `Canvas.grid()`: cached blob layer → retro reveal mask → center box (always on top,
-repainted every tick for the wave) → post-upload arrows. The blob layer (`_blob_layer`) is
+repainted when the wave's letter styles actually change — `_tick` skips identical frames and
+pauses the timer while the terminal is unfocused) → post-upload arrows. The blob layer (`_blob_layer`) is
 expensive (one Rich `Style` per cell) so it's cached and only rebuilt on content/size change
 via `set_blobs()`/`invalidate()`; the box paints on a per-frame copy. Don't move box/arrow
 painting into the cached layer.

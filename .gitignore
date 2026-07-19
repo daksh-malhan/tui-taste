@@ -1,4 +1,18 @@
 node_modules/
 __pycache__/
 .venv/
+venv/
 *.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.DS_Store
+.idea/
+.vscode/
+tui-taste-*.txt
+images_backup_*/
+.claude/settings.local.json
+collages.json
+Screenshot *.png

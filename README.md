@@ -1,12 +1,25 @@
 # tui-taste
 
-Terminal TUI that turns folders of images into full-color, per-pixel ASCII-art
-"blobs" scattered across the screen. Each folder is a **collage** (a "collective");
-launch drops you on a retrofuturistic flight-deck landing page where you open,
-create, and switch between them. Inside a collage a fixed center box shows
-`uncdax`, cycling 50 text styles in a left→right wave, never covering more than
-25% of any blob beneath it. Images scraped from [cosmos.so](https://cosmos.so)
-become clickable — click one to open a detail card with its scraped metadata.
+**Your image folders, rendered as full-color ASCII collages in the terminal.**
+
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![Textual](https://img.shields.io/badge/built%20with-textual-5a5aff.svg)](https://textual.textualize.io/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+![terminal](https://img.shields.io/badge/-terminal-lightgrey.svg)
+![ascii-art](https://img.shields.io/badge/-ascii--art-lightgrey.svg)
+![tui](https://img.shields.io/badge/-tui-lightgrey.svg)
+
+tui-taste scatters a folder of images across one full-screen terminal canvas as
+per-pixel, 24-bit color ASCII "blobs" — no image protocol, no sixel, just half-block
+glyphs. Each folder is a **collage**; launch drops you on a retrofuturistic flight-deck
+landing page where you open, create, and switch between them. Images scraped from
+[cosmos.so](https://cosmos.so) become clickable, opening a detail card with their
+scraped metadata.
+
+![tui-taste rendering an image collage in the terminal](docs/screenshot.png)
+
+A fixed center box shows `uncdax`, cycling 50 text styles in a left→right wave, and
+never covers more than 25% of any blob beneath it.
 
 ## Install
 
@@ -28,24 +41,26 @@ tui-taste
 ```
 
 Flags:
-- `--cell-aspect FLOAT` — terminal cell height:width ratio (default `2.0`).
-- `--seed INT` — deterministic random sizes/positions/wave.
-- `--read` / `-read` — read-only: disable adding links (the `w` key).
-- `-p NAME` — open the named collage from the manifest directly, skipping the
-  landing page. Fails loud if `NAME` is absent.
-- `--collages PATH` — collage manifest path (default `./collages.json`).
+
+| Flag | Effect |
+|------|--------|
+| `--cell-aspect FLOAT` | terminal cell height:width ratio (default `2.0`) |
+| `--seed INT` | deterministic random sizes / positions / wave |
+| `--read` / `-read` | read-only: disable adding links (the `w` key) |
+| `-p NAME` | open the named collage from the manifest directly, skipping the landing page — fails loud if `NAME` is absent |
+| `--collages PATH` | collage manifest path (default `./collages.json`) |
 
 Env: `TUI_TASTE_TEXT=hello` overrides the center-box text.
 
-Supported images: png, jpg/jpeg, gif, bmp, webp, tiff. Unreadable/corrupt files
-are skipped (logged), not fatal. Empty folder → empty canvas, app still runs.
+Supported images: png, jpg/jpeg, gif, bmp, webp, tiff. Unreadable or corrupt files are
+skipped and logged, never fatal. An empty folder gives an empty canvas — the app still runs.
 
 ## Landing page
 
-Plain launch shows the flight deck: a NAV REGISTRY of your collages, a live
-DEEP FIELD orbital plot (collectives ride the rings as clickable planets), a
-SYSTEMS panel of real fleet telemetry, and a COMMAND line. A boot systems-check
-plays first (any key skips it; suppressed under reduced motion / headless).
+Plain launch shows the flight deck: a NAV REGISTRY of your collages, a live DEEP FIELD
+orbital plot (collectives ride the rings as clickable planets), a SYSTEMS panel of real
+fleet telemetry, and a COMMAND line. A boot systems-check plays first — any key skips it,
+and it is suppressed under reduced motion or headless.
 
 Type commands into the prompt:
 
@@ -77,6 +92,24 @@ Type commands into the prompt:
 | Ctrl-C | quit |
 | resize | re-lay-out the scene (debounced) |
 
+## How it works
+
+The pipeline is **scan → size → place → convert (worker) → composite**. A scan collects
+supported files; each gets a size as a percentage of terminal width (aspect-corrected,
+biased small); placement uses a MaxRects free-list, spreading blobs farthest-from-placed
+and falling back to stacking when the canvas fills. Decoding and conversion run on
+background threads that only read files and return immutable results — every mutation
+happens on the app thread, and results tagged with a stale generation are discarded.
+Everything then composites into a single canvas widget, where paint order is z-order.
+
+- **Two pixels per cell.** Each cell is a `▀` upper-half block: foreground color is the
+  top pixel, background color is the bottom one, doubling vertical resolution for free.
+- **24-bit color, downgraded late.** Cells hold raw RGB; the terminal's color depth is
+  applied at render time, so it is never a cache key.
+- **Cached layers.** Decoded images and sized blobs are `lru_cache`d by
+  (realpath, mtime); the expensive blob layer is rebuilt only on content or size change,
+  while the wave-animated center box repaints every tick on a copy.
+
 ## Fetch standalone
 
 Scrape + download a cosmos.so element page without launching the TUI:
@@ -85,8 +118,8 @@ Scrape + download a cosmos.so element page without launching the TUI:
 python -m tui_taste.fetch <cosmos-url> ...
 ```
 
-Downloads the native-res PNG into the folder and records its metadata in
-`links.json` beside the images.
+Downloads the native-res lossless PNG into the folder and records its metadata in
+`links.json` beside the images. Dedup is by image uuid.
 
 ## Develop
 
@@ -95,5 +128,25 @@ pytest -q          # tests (asyncio_mode=auto)
 ruff check .       # lint (line-length 100)
 ```
 
-`CLAUDE.md` documents the architecture; `PLAN.md`, `design.md`, and
-`docs/superpowers/specs/` hold the original spec/design rationale.
+Single test file or test:
+
+```bash
+pytest tests/test_layout.py -q
+pytest tests/test_layout.py::test_name
+```
+
+## Contributing
+
+Issues and pull requests welcome. Before opening one, run `pytest -q` and `ruff check .`
+— both should be clean. `CLAUDE.md` documents the architecture cluster by cluster (which
+module owns what, the threading contract, the landing-page gate that every new key must
+respect); `PLAN.md`, `design.md`, and `docs/superpowers/specs/` hold the original
+spec and design rationale.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+---
+
+**Topics:** `tui` `terminal` `ascii-art` `textual` `python` `image-viewer` `collage` `cli`

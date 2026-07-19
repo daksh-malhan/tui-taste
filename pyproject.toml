@@ -6,8 +6,30 @@ build-backend = "hatchling.build"
 name = "tui-taste"
 version = "0.1.0"
 description = "Colored ASCII-art image collage TUI"
+readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Daksh Malhan", email = "malhandaksh0@gmail.com" }]
+keywords = ["terminal", "tui", "ascii-art", "textual", "images", "collage", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Terminals",
+    "Topic :: Multimedia :: Graphics",
+]
 dependencies = ["textual>=0.80", "pillow>=10"]
+
+[project.urls]
+Homepage = "https://github.com/daksh-malhan/tui-taste"
+Repository = "https://github.com/daksh-malhan/tui-taste"
+Issues = "https://github.com/daksh-malhan/tui-taste/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5"]
