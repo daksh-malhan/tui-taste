@@ -18,6 +18,8 @@ BOX_H = 3
 
 MAX_RENDERED_FILES = 200
 
+FILTER_DIM = 0.28  # search filter: RGB scale for non-matching (dimmed) blob cells
+
 DECODE_CACHE_SIZE = 64
 RENDER_CACHE_SIZE = 256
 

@@ -7,6 +7,7 @@ box last (always on top). Reactivity (resize/refresh, workers) is Cluster 4.
 from __future__ import annotations
 
 import colorsys
+import datetime as dt
 import logging
 import os
 import random
@@ -25,11 +26,14 @@ from textual.widgets import Input
 from .box import TEXT, StyleWave, box_rect, box_width, build_style_pool
 from .card import ImageCard
 from .collage import Collage
-from .config import MAX_RENDERED_FILES, STYLE_STAGGER, SUPPORTED_EXTS
+from .config import FILTER_DIM, MAX_RENDERED_FILES, STYLE_STAGGER, SUPPORTED_EXTS
 from .convert import HALF, convert
-from .fetch import enrich, fetch
-from .layout import Layout
+from .export import write_export
+from .fetch import enrich, fetch, meta_for
+from .filter import color_name, dominant_rgb, matches
+from .layout import LAYOUT_MODES, Layout
 from .models import Blob, FileId, Rect
+from .stats import StatsScreen, aggregate
 
 log = logging.getLogger("tui_taste")
 
@@ -38,6 +42,29 @@ Cell = tuple[str, Style]
 # retro-TV reveal: paint top-down one row at a time on reload (`r`)
 REVEAL_STEP = 0.012        # seconds between rows — visible but not painful
 REVEAL_ROWS_PER_STEP = 1   # rows revealed per tick
+
+TIP_STYLE = Style(color=Color.from_rgb(20, 20, 20),  # dark ink on a pale chip —
+                  bgcolor=Color.from_rgb(230, 230, 230), bold=True)  # reads over any blob
+
+
+def hover_tip(blob: "Blob | None") -> str | None:
+    """The floating hover label for a blob: ``author — title`` from scraped meta,
+    whichever of the two exists, else the bare filename. ``None`` when the blob is
+    absent or not yet placed/rendered (nothing to point at)."""
+    if blob is None or blob.rect is None or blob.renderable is None or blob.fid is None:
+        return None
+    meta = meta_for(blob.fid.realpath)
+    parts = [p for p in ((meta.get("author") or "").strip(),
+                         (meta.get("title") or "").strip()) if p]
+    if parts:
+        return " — ".join(parts)
+    # ponytail: no scraped meta => bare filename stem, the cheapest useful label
+    return os.path.splitext(os.path.basename(blob.fid.realpath))[0]
+
+
+def _dim_rgb(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Scale an RGB toward black for search non-matches (see config.FILTER_DIM)."""
+    return tuple(int(c * FILTER_DIM) for c in rgb)
 
 
 class _Grid:
@@ -68,10 +95,21 @@ class Canvas(Widget):
         self.arrows: list[tuple[int, int, str, Style]] = []  # (x,y,glyph,style) overlay
         self.arrow_visible = True  # blink: app toggles this each tick
         self.reveal_rows: int | None = None  # retro reveal: rows shown from top (None=all)
+        self.tip: tuple[int, int, str] | None = None  # (cursor_x, cursor_y, text) hover tag
+        self._tip_blob = None  # debounce: re-resolve meta only when the hovered blob changes
+        self._tip_text: str | None = None  # cached label for _tip_blob
+        self.dimmed: set[int] = set()  # id(blob) of search non-matches (empty => no filter)
 
     def set_blobs(self, blobs: list) -> None:
         self.blobs = blobs
+        self.dimmed = set()  # new content => drop any stale filter (ids no longer valid)
         self._blob_cache = None  # content changed => rebuild the static layer
+
+    def set_filter(self, dimmed: set[int]) -> None:
+        """Mark which blobs the search filter dims; rebuilds the cached blob layer
+        (filter changes are user-paced, not per-frame, so an invalidate is cheap)."""
+        self.dimmed = dimmed
+        self._blob_cache = None
 
     def invalidate(self) -> None:
         self._blob_cache = None
@@ -93,6 +131,7 @@ class Canvas(Widget):
                 continue
             ab = blob.renderable
             link = blob.link or None  # OSC 8 hyperlink: whole blob clickable (Rich groups by link)
+            dim = id(blob) in self.dimmed  # search filter: non-matches render darkened
             for cy in range(ab.h):
                 ry = blob.rect.y + cy
                 if not 0 <= ry < h:
@@ -103,10 +142,12 @@ class Canvas(Widget):
                     if not 0 <= rx < w:
                         continue
                     pair = ab.cells[base + cx]  # (fg_top, bg_bottom)
-                    key = (pair, link)  # link varies per blob => part of the memo key
+                    key = (pair, link, dim)  # link + dim vary per blob => part of the memo key
                     st = styles.get(key)
                     if st is None:
                         fg, bg = pair
+                        if dim:
+                            fg, bg = _dim_rgb(fg), _dim_rgb(bg)
                         st = styles[key] = Style(color=Color.from_rgb(*fg),
                                                  bgcolor=Color.from_rgb(*bg), link=link)
                     grid[ry][rx] = (HALF, st)
@@ -126,7 +167,22 @@ class Canvas(Widget):
                 for ax, ay, glyph, st in self.arrows:  # pointers, on top of all
                     if 0 <= ax < w and 0 <= ay < h:
                         grid[ay][ax] = (glyph, st)
+            if self.tip is not None:  # hover tag: top-most, on the per-frame copy only
+                self._paint_tip(grid, w, h)
         return grid
+
+    def _paint_tip(self, grid: list[list[Cell]], w: int, h: int) -> None:
+        """One-line hover label near the cursor, clamped on-screen and truncated
+        to the canvas width. Painted on the copy — never the cached blob layer."""
+        x, y, text = self.tip
+        text = f" {text} "[:w]  # a little breathing room so the chip reads as a tag
+        ty = y + 1 if y + 1 < h else y - 1  # below the cursor, or above near the edge
+        if not 0 <= ty < h:
+            return
+        tx = max(0, min(x, w - len(text)))  # keep the whole chip on-screen
+        for i, ch in enumerate(text):
+            if 0 <= tx + i < w:
+                grid[ty][tx + i] = (ch, TIP_STYLE)
 
     def _paint_box(self, grid: list[list[Cell]], w: int, h: int) -> None:
         box = box_rect(w, h, box_width(self.text))
@@ -152,15 +208,35 @@ class Canvas(Widget):
                 return blob
         return None
 
+    def _in_box(self, x: int, y: int) -> bool:  # box paints over blobs => swallows the pointer
+        box = box_rect(self.size.width, self.size.height, box_width(self.text))
+        return box.x <= x < box.x + box.w and box.y <= y < box.y + box.h
+
     def on_click(self, event: events.Click) -> None:
         # click a scraped image => open its info card (any mouse-reporting terminal)
-        box = box_rect(self.size.width, self.size.height,  # box paints over blobs => swallows clicks
-                       box_width(self.text))
-        if box.x <= event.x < box.x + box.w and box.y <= event.y < box.y + box.h:
+        if self._in_box(event.x, event.y):
             return
         blob = self._blob_at(event.x, event.y)
         if blob and blob.link:
             self.app.push_screen(ImageCard(blob, (self.size.width, self.size.height)))
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        # lightweight preview: a floating tag with the blob's author/title, shown
+        # before the click-to-open card. Box overlay wins, matching on_click.
+        blob = None if self._in_box(event.x, event.y) else self._blob_at(event.x, event.y)
+        if blob is not self._tip_blob:  # debounce the meta_for disk read to blob changes
+            self._tip_blob = blob
+            self._tip_text = hover_tip(blob)
+        tip = (event.x, event.y, self._tip_text) if self._tip_text else None
+        if tip != self.tip:
+            self.tip = tip
+            self.refresh()
+
+    def on_leave(self, event: events.Leave) -> None:
+        if self.tip is not None:  # cursor left the canvas => drop the tag
+            self.tip = None
+            self._tip_blob = self._tip_text = None
+            self.refresh()
 
 
 class TuiTasteApp(App):
@@ -169,19 +245,23 @@ class TuiTasteApp(App):
         ("ctrl+c", "quit", "Quit"),
         ("r", "refresh", "Rescan folder"),
         ("w", "add_link", "Add cosmos link"),
+        ("s", "export", "Save canvas"),
+        ("m", "cycle_layout", "Layout mode"),
+        ("/", "search", "Search"),
+        ("t", "stats", "Collage stats"),
     ]
     # overlay layer => the input floats over the canvas without resizing it
     # (a docked widget on `base` would shrink the canvas and trigger a relayout)
     CSS = """
     Screen { layers: base overlay; }
-    #link {
+    #link, #search {
         layer: overlay;
         dock: bottom;
         width: 100%;
         border: round $accent;
         display: none;
     }
-    #link.show { display: block; }
+    #link.show, #search.show { display: block; }
     """
 
     def __init__(self, folder: str = "./images", cell_aspect: float = 2.0,
@@ -199,6 +279,7 @@ class TuiTasteApp(App):
         self.seed = seed
         self.rng = random.Random(seed)
         self.layout: Layout | None = None
+        self._mode_idx = 0  # index into LAYOUT_MODES; `m` cycles, persists across reloads
         self.canvas = Canvas()
         # multi-page: pick the start collage (validated by build_app); single-page
         # leaves folder = arg and box text = config.TEXT (today's behavior).
@@ -224,11 +305,14 @@ class TuiTasteApp(App):
         self._arrow_gen = 0  # token: stale timer cb must not clear newer arrows
         self._reveal_timer = None  # retro top-down reveal interval (reload)
         self._reveal_gen = 0  # token: stale tick from a prior reveal must not mutate
+        self._color_names: dict[int, str] = {}  # id(blob) -> dominant color name (search)
 
     def compose(self) -> ComposeResult:
         yield self.canvas
         yield Input(id="link",
                     placeholder="paste cosmos link — enter to fetch, esc to cancel")
+        yield Input(id="search",
+                    placeholder="filter: tags / author / title / color — esc clears")
 
     def on_mount(self) -> None:
         self.canvas.focus()  # keep focus off the Input until `w` is pressed
@@ -289,6 +373,9 @@ class TuiTasteApp(App):
         """Build a fresh layout + convert all blobs (the launch / `r`-reload path)."""
         self.layout = Layout(w, h, self.rng, box=box_rect(w, h, box_width(self.canvas.text)))
         self.layout.populate(self._scan())
+        if self._mode_idx:  # keep the chosen arrangement across reloads (populate is scatter)
+            self.layout.arrange(LAYOUT_MODES[self._mode_idx])
+        self._color_names.clear()  # fresh blobs => stale id()-keyed color names are gone
         self.canvas.set_blobs(self.layout.blobs)
         self._gen += 1
         self._convert_blobs(self.canvas.blobs, self._gen)
@@ -453,6 +540,41 @@ class TuiTasteApp(App):
         self._start_reveal(h)  # retro TV: paint top-down row by row
         self.canvas.refresh()
 
+    # --- export (`s`): dump the composited canvas to timestamped .txt files ------
+    def action_export(self) -> None:
+        """Save exactly what's composited on screen: a colored ANSI `.txt` plus a
+        plain-glyph `.txt`, into the working dir with a timestamped name.
+
+        The grid snapshot is taken here on the app thread (reads live canvas
+        state); serialization is pure and the write is a tiny local dump, so it
+        runs inline rather than on a worker.
+        """
+        if self.start_on_landing:
+            return  # landing deck up: the canvas behind it isn't the user's view
+        if not (self.canvas.size.width and self.canvas.size.height):
+            return  # no canvas yet: nothing to export
+        grid = self.canvas.grid()  # the same cells Canvas.render paints
+        try:
+            ansi_path, _plain = write_export(grid, Path.cwd(), dt.datetime.now())
+        except OSError as e:
+            self.notify(f"export failed: {e}", severity="error")
+            return
+        self.notify(f"saved {ansi_path.name} (+ .plain.txt)")
+
+    def action_cycle_layout(self) -> None:
+        """`m`: cycle scatter -> grid -> color and re-arrange in place. Blob sizes
+        are unchanged between modes, so existing renderables stay valid; we just
+        rebump the generation and rebuild the cached blob layer for the new rects."""
+        if self.layout is None or self.start_on_landing:
+            return  # scene not built yet, or the landing deck is up
+        self._mode_idx = (self._mode_idx + 1) % len(LAYOUT_MODES)
+        self.layout.arrange(LAYOUT_MODES[self._mode_idx])  # mutates on the app thread
+        self.canvas.set_blobs(self.layout.blobs)  # invalidates the cached blob layer
+        self._gen += 1  # drop stale worker results; re-render any not-yet-converted blob
+        self._convert_blobs(self.canvas.blobs, self._gen)
+        self.notify(f"layout: {LAYOUT_MODES[self._mode_idx]}")
+        self.canvas.refresh()
+
     # --- retro reveal: top-down line-by-line paint after reload -----------------
     def _start_reveal(self, h: int) -> None:
         if not h:
@@ -492,7 +614,70 @@ class TuiTasteApp(App):
         inp.remove_class("show")
         self.canvas.focus()
 
+    # --- search / filter (`/`): live-dim non-matching blobs by scraped metadata ---
+    def action_search(self) -> None:
+        if self.start_on_landing:
+            return  # nothing to filter until a collage is open
+        inp = self.query_one("#search", Input)
+        inp.value = ""  # start a fresh search
+        inp.add_class("show")
+        inp.focus()
+        self._apply_filter("")  # empty => show all, then live-filter as they type
+
+    def _close_search(self, clear_filter: bool) -> None:
+        inp = self.query_one("#search", Input)
+        inp.value = ""
+        inp.remove_class("show")
+        self.canvas.focus()
+        if clear_filter:  # esc cancels; enter keeps the current view
+            self._apply_filter("")
+
+    # --- stats (`t`): aggregate this collage's scraped metadata into an overlay --
+    def action_stats(self) -> None:
+        """Count authors / tags / dominant colors over the current blobs and show
+        the overlay. Reads run on the app thread: `meta_for` is a small cached
+        sidecar read and the colors come from the already-rendered blobs."""
+        if self.layout is None or self.start_on_landing:
+            return  # no scene yet, or the landing deck is up: nothing to count
+        metas, colors = [], []
+        for blob in self.canvas.blobs:
+            if blob.fid is not None:
+                metas.append(meta_for(blob.fid.realpath))
+            if blob.renderable is not None:
+                colors.append(self._color_name(blob))
+        self.push_screen(StatsScreen(aggregate(metas, colors)))
+
+    def _color_name(self, blob: Blob) -> str:
+        """Cached dominant-color name for a rendered blob (shared by search + stats)."""
+        name = self._color_names.get(id(blob))
+        if name is None:
+            name = self._color_names[id(blob)] = color_name(dominant_rgb(blob.renderable))
+        return name
+
+    def _haystack(self, blob: Blob) -> str:
+        """Blob's search text: scraped metadata + dominant color name (cached; the
+        color is derived from the in-memory renderable, so no decode on this path)."""
+        hay = blob.meta_text
+        if blob.renderable is not None:
+            hay = f"{hay} {self._color_name(blob)}"
+        return hay
+
+    def _apply_filter(self, query: str) -> None:
+        if not query.strip() or self.layout is None:
+            self.canvas.set_filter(set())  # empty query => restore all
+        else:
+            self.canvas.set_filter({id(b) for b in self.canvas.blobs
+                                    if not matches(query, self._haystack(b))})
+        self.canvas.refresh()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "search":
+            self._apply_filter(event.value)  # live filter as the user types
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "search":
+            self._close_search(clear_filter=False)  # enter keeps the filtered view
+            return
         if self.read_only:
             return  # read-only: never fetch, even if a submit event slips through
         seen, urls = set(), []  # comma-separated, dedup duplicate links in one submit
@@ -508,6 +693,9 @@ class TuiTasteApp(App):
     def on_key(self, event: events.Key) -> None:
         if event.key == "escape" and self.query_one("#link", Input).has_class("show"):
             self._close_link()
+            event.stop()
+        elif event.key == "escape" and self.query_one("#search", Input).has_class("show"):
+            self._close_search(clear_filter=True)  # esc clears the filter, restores all
             event.stop()
 
     @work(thread=True)
