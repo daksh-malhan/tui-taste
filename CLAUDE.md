@@ -21,6 +21,10 @@ layout/wave), `--read`/`-read` (disable `w` add-link), `-p NAME` (open a manifes
 directly, skipping the landing page), `--collages PATH` (manifest, default `./collages.json`).
 Env override: `TUI_TASTE_TEXT=hello` sets the default center-box text.
 
+In-collage keys: `r` rescan, `w` add-link, `/` search-filter, `m` cycle layout mode,
+`t` stats overlay, `s` export canvas, `q` back to landing. All except `r`/`w` are
+gated on `start_on_landing` too — see the landing-gate note under Multi-page collages.
+
 ## Architecture
 
 Textual TUI that scatters folder images as full-color half-block ASCII "blobs" across one
@@ -51,9 +55,19 @@ painting into the cached layer.
 - **layout.py** — sizing (% of term width, triangular-biased small, aspect + dual clamp +
   `clamp_cells`), placement (free-list candidates → `_spread` farthest-from-placed → stacking
   fallback when full → deferred), and the **≤25% box-coverage invariant** asserted after every
-  layout-affecting op.
+  layout-affecting op. Also `LAYOUT_MODES` + `arrange(mode)`: scatter (free-list spread),
+  grid and color (both `_shelf_pack`, color hue-sorts first). Mode persists across reloads.
 - **box.py** — center box geometry, a fixed 50-style pool (10 WCAG-≥4.5:1 colors × 5 attr sets),
   and `StyleWave` (per-letter ripple, deterministic in cycle index + rng seed).
+- **filter.py** — pure search helpers: `search_text` (meta → haystack), `matches`, and
+  `dominant_rgb`/`color_name` (color read off the in-memory `AsciiBlob`, so `/` and the stats
+  histogram never decode an image on the app thread).
+- **stats.py** — `t` overlay. `aggregate` counts authors/tags/colors in one pass; `cloud_lines`
+  and `hist_lines` are pure builders. Frequency drives weight/color, not glyph size (a cell is
+  a cell). `StatsScreen` sets `width: auto` so it's a card, not a full-width band.
+- **export.py** — `s` dump. `grid_to_ansi`/`grid_to_plain`/`write_export`, all pure (clock
+  injected). Serializes the same composited cells `Canvas.grid()` paints, via Rich's own
+  `Style.render`.
 
 ### Threading contract (critical)
 Conversions run on Textual `@work(thread=True)` workers. Workers **only read files and return
@@ -75,7 +89,10 @@ prompt). Commands `open`/`new`/`del`/`ls`/`rand`/`help`/`quit` (each with short 
 `new` creates folder-then-manifest-entry, `open`/planet-click switch scene via
 `App.show_collage`. `-p NAME` bypasses landing and fails loud if the name is absent. The
 `start_on_landing` flag gates folder-dependent work (resize/refresh/add-link no-op while the
-landing screen is up).
+landing screen is up). **Every collage-only action must check it** — `/`, `m`, `t` and `s` all
+do. This is the seam a clean textual merge won't catch: the canvas still exists behind the
+deck, so an unguarded action happily filters/exports a view the user isn't looking at.
+`tests/test_landing_gate.py` locks it down; add a case there with any new key.
 
 ### Fetch & cards
 `fetch.py` scrapes cosmos.so element pages: `og:image` → cdn uuid (filename), JSON-LD

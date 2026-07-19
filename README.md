@@ -67,6 +67,11 @@ Type commands into the prompt:
 |-----|--------|
 | `r` | rescan folder (add new, re-convert modified, drop deleted) |
 | `w` | add a cosmos.so link (scrapes + downloads the image) — disabled with `--read` |
+| `/` | search: filter blobs by tag / author / title / color; non-matches dim (`esc` clears) |
+| `m` | cycle layout: scatter → grid → color-sorted (hue gradient wall) |
+| `t` | collage stats: top authors, tag cloud, dominant-color histogram (`esc` closes) |
+| `s` | save the composited canvas to `tui-taste-<timestamp>.txt` (ANSI colored) + `.plain.txt` |
+| hover image | floating tag with its author — title |
 | click image | open its detail card (when the blob has a scraped link) |
 | `q` | back to the landing page |
 | Ctrl-C | quit |
