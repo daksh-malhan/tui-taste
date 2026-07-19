@@ -300,6 +300,8 @@ class TuiTasteApp(App):
         self._layouts_committed = 0
         self._worker_thread_names: list[str] = []
         self._ticks = 0  # event-loop ticks (proves UI responsiveness during workers)
+        self._wave_timer = None  # wave repaint interval — paused while unfocused
+        self._last_styles = None  # last painted wave styles; unchanged => skip repaint
         self._arrow_timer = None  # post-upload arrows clear timer (30s)
         self._arrow_blink = None  # blink interval timer
         self._arrow_gen = 0  # token: stale timer cb must not clear newer arrows
@@ -319,7 +321,7 @@ class TuiTasteApp(App):
         self.canvas.wave = StyleWave(self.rng, build_style_pool(), len(self.canvas.text))
         # tick the wave (and repaint) — also proves the event loop runs during
         # worker conversions (UI responsiveness, see test_threading)
-        self.set_interval(STYLE_STAGGER, self._tick)
+        self._wave_timer = self.set_interval(STYLE_STAGGER, self._tick)
         if self.start_on_landing:
             from .landing import BootScreen, LandingScreen
             self.push_screen(LandingScreen(self.manifest_path))
@@ -349,7 +351,27 @@ class TuiTasteApp(App):
 
     def _tick(self) -> None:
         self._ticks += 1
+        # grid() copies every row and Rich re-renders the whole screen, so an
+        # unconditional 11 fps repaint burns battery painting identical frames.
+        # Only the wave animates here; repaint when a letter's style actually
+        # changed (~6 of every 28 ticks) and never behind the landing screen.
+        if self.start_on_landing or self.canvas.wave is None:
+            return
+        styles = self.canvas.wave.letter_styles(self.canvas.time_fn())
+        if styles == self._last_styles:
+            return
+        self._last_styles = styles
         self.canvas.refresh()
+
+    # Terminal unfocused => nothing to animate. Textual fires these on focus
+    # change; timers resume where they left off, so the wave just skips ahead.
+    def on_app_blur(self) -> None:
+        if self._wave_timer is not None:
+            self._wave_timer.pause()
+
+    def on_app_focus(self) -> None:
+        if self._wave_timer is not None:
+            self._wave_timer.resume()
 
     def _scan(self) -> list[FileId]:
         try:

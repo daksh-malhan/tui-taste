@@ -697,7 +697,15 @@ class LandingScreen(Screen):
         # screen timers stop on pop, so no leak into the collage
         if not getattr(self.app, "is_headless", False) and \
                 getattr(self.app, "animation_level", "full") != "none":
-            self.set_interval(1 / ORBIT_FPS, self._tick_orbit)
+            self._orbit_timer = self.set_interval(1 / ORBIT_FPS, self._tick_orbit)
+
+    def on_app_blur(self) -> None:  # unfocused terminal: stop replotting the field
+        if getattr(self, "_orbit_timer", None) is not None:
+            self._orbit_timer.pause()
+
+    def on_app_focus(self) -> None:
+        if getattr(self, "_orbit_timer", None) is not None:
+            self._orbit_timer.resume()
 
     def _tick_orbit(self) -> None:
         self._phase += ORBIT_STEP
