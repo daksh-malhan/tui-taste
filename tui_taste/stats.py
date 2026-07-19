@@ -127,12 +127,19 @@ def build_stats(st: dict, width: int = 54):
 class StatsScreen(ModalScreen):
     """`t` overlay. Esc (or any other key) drops back to the canvas."""
 
+    # width/height auto => the widget is the card itself, not a full-width black
+    # band across the canvas (same shape ImageCard uses).
+    CSS = """
+    StatsScreen { background: $background 30%; align: center middle; }
+    #stats { width: auto; height: auto; }
+    """
+
     def __init__(self, st: dict):
         super().__init__()
         self.st = st
 
     def compose(self):
-        yield Static(build_stats(self.st))
+        yield Static(build_stats(self.st), id="stats")
 
     def on_key(self, event: events.Key) -> None:
         event.stop()

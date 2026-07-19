@@ -44,6 +44,17 @@ async def test_stats_overlay_counts_authors_and_tags(tmp_path):
         assert st["colors"]  # dominant colors counted off the rendered blobs
 
 
+async def test_stats_overlay_is_a_card_not_a_full_width_bar(tmp_path):
+    _seed(tmp_path)
+    app = TuiTasteApp(str(tmp_path))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.press("t")
+        await pilot.pause()
+        card = app.screen.query_one("#stats")
+        assert card.size.width < 100  # sized to content, canvas still visible beside it
+        assert card.size.height < 30
+
+
 async def test_esc_closes_stats_overlay(tmp_path):
     _seed(tmp_path)
     app = TuiTasteApp(str(tmp_path))
