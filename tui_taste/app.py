@@ -28,7 +28,7 @@ from .collage import Collage
 from .config import MAX_RENDERED_FILES, STYLE_STAGGER, SUPPORTED_EXTS
 from .convert import HALF, convert
 from .fetch import enrich, fetch
-from .layout import Layout
+from .layout import LAYOUT_MODES, Layout
 from .models import Blob, FileId, Rect
 
 log = logging.getLogger("tui_taste")
@@ -169,6 +169,7 @@ class TuiTasteApp(App):
         ("ctrl+c", "quit", "Quit"),
         ("r", "refresh", "Rescan folder"),
         ("w", "add_link", "Add cosmos link"),
+        ("m", "cycle_layout", "Layout mode"),
     ]
     # overlay layer => the input floats over the canvas without resizing it
     # (a docked widget on `base` would shrink the canvas and trigger a relayout)
@@ -196,6 +197,7 @@ class TuiTasteApp(App):
         self.seed = seed
         self.rng = random.Random(seed)
         self.layout: Layout | None = None
+        self._mode_idx = 0  # index into LAYOUT_MODES; `m` cycles, persists across reloads
         self.canvas = Canvas()
         # multi-page: pick the start collage (validated by build_app); single-page
         # leaves folder = arg and box text = config.TEXT (today's behavior).
@@ -276,6 +278,8 @@ class TuiTasteApp(App):
         """Build a fresh layout + convert all blobs (the launch / `r`-reload path)."""
         self.layout = Layout(w, h, self.rng, box=box_rect(w, h, box_width(self.canvas.text)))
         self.layout.populate(self._scan())
+        if self._mode_idx:  # keep the chosen arrangement across reloads (populate is scatter)
+            self.layout.arrange(LAYOUT_MODES[self._mode_idx])
         self.canvas.set_blobs(self.layout.blobs)
         self._gen += 1
         self._convert_blobs(self.canvas.blobs, self._gen)
@@ -407,6 +411,20 @@ class TuiTasteApp(App):
         self._clear_arrows()  # any manual refresh drops the post-upload arrows
         self._build_scene(w, h)  # fresh layout every press, like a new run
         self._start_reveal(h)  # retro TV: paint top-down row by row
+        self.canvas.refresh()
+
+    def action_cycle_layout(self) -> None:
+        """`m`: cycle scatter -> grid -> color and re-arrange in place. Blob sizes
+        are unchanged between modes, so existing renderables stay valid; we just
+        rebump the generation and rebuild the cached blob layer for the new rects."""
+        if self.layout is None:
+            return  # scene not built yet (no canvas size)
+        self._mode_idx = (self._mode_idx + 1) % len(LAYOUT_MODES)
+        self.layout.arrange(LAYOUT_MODES[self._mode_idx])  # mutates on the app thread
+        self.canvas.set_blobs(self.layout.blobs)  # invalidates the cached blob layer
+        self._gen += 1  # drop stale worker results; re-render any not-yet-converted blob
+        self._convert_blobs(self.canvas.blobs, self._gen)
+        self.notify(f"layout: {LAYOUT_MODES[self._mode_idx]}")
         self.canvas.refresh()
 
     # --- retro reveal: top-down line-by-line paint after reload -----------------
