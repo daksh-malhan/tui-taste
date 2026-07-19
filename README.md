@@ -62,6 +62,8 @@ orbital plot (collectives ride the rings as clickable planets), a SYSTEMS panel 
 fleet telemetry, and a COMMAND line. A boot systems-check plays first — any key skips it,
 and it is suppressed under reduced motion or headless.
 
+![The flight deck: NAV REGISTRY, DEEP FIELD orbital plot, SYSTEMS telemetry, COMMAND line](docs/landing.png)
+
 Type commands into the prompt:
 
 | Command | Action |
@@ -91,6 +93,28 @@ Type commands into the prompt:
 | `q` | back to the landing page |
 | Ctrl-C | quit |
 | resize | re-lay-out the scene (debounced) |
+
+### `/` — search
+
+Type a tag, author, title or color name. Matches stay lit, everything else dims, so the
+hits read at a glance. Filtering is done off the in-memory blobs, so no image is decoded
+on the app thread. Here, `blue`:
+
+![Searching for "blue" — matching blobs stay lit, the rest dim](docs/search.png)
+
+### `m` — layout modes
+
+`m` cycles scatter → grid → color. Color hue-sorts before shelf-packing, so the wall
+runs warm to cool:
+
+![Color layout mode — blobs shelf-packed in a warm-to-cool hue gradient](docs/layout-color.png)
+
+### `t` — collage stats
+
+Top authors, a frequency-weighted tag cloud, and a dominant-color histogram. Frequency
+drives weight and color, not glyph size — a cell is a cell:
+
+![Stats overlay showing authors, tag cloud and color histogram](docs/stats.png)
 
 ## How it works
 
