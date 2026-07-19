@@ -7,6 +7,7 @@ box last (always on top). Reactivity (resize/refresh, workers) is Cluster 4.
 from __future__ import annotations
 
 import colorsys
+import datetime as dt
 import logging
 import os
 import random
@@ -27,6 +28,7 @@ from .card import ImageCard
 from .collage import Collage
 from .config import MAX_RENDERED_FILES, STYLE_STAGGER, SUPPORTED_EXTS
 from .convert import HALF, convert
+from .export import write_export
 from .fetch import enrich, fetch
 from .layout import Layout
 from .models import Blob, FileId, Rect
@@ -169,6 +171,7 @@ class TuiTasteApp(App):
         ("ctrl+c", "quit", "Quit"),
         ("r", "refresh", "Rescan folder"),
         ("w", "add_link", "Add cosmos link"),
+        ("s", "export", "Save canvas"),
     ]
     # overlay layer => the input floats over the canvas without resizing it
     # (a docked widget on `base` would shrink the canvas and trigger a relayout)
@@ -408,6 +411,25 @@ class TuiTasteApp(App):
         self._build_scene(w, h)  # fresh layout every press, like a new run
         self._start_reveal(h)  # retro TV: paint top-down row by row
         self.canvas.refresh()
+
+    # --- export (`s`): dump the composited canvas to timestamped .txt files ------
+    def action_export(self) -> None:
+        """Save exactly what's composited on screen: a colored ANSI `.txt` plus a
+        plain-glyph `.txt`, into the working dir with a timestamped name.
+
+        The grid snapshot is taken here on the app thread (reads live canvas
+        state); serialization is pure and the write is a tiny local dump, so it
+        runs inline rather than on a worker.
+        """
+        if not (self.canvas.size.width and self.canvas.size.height):
+            return  # no canvas yet (e.g. landing screen up): nothing to export
+        grid = self.canvas.grid()  # the same cells Canvas.render paints
+        try:
+            ansi_path, _plain = write_export(grid, Path.cwd(), dt.datetime.now())
+        except OSError as e:
+            self.notify(f"export failed: {e}", severity="error")
+            return
+        self.notify(f"saved {ansi_path.name} (+ .plain.txt)")
 
     # --- retro reveal: top-down line-by-line paint after reload -----------------
     def _start_reveal(self, h: int) -> None:
