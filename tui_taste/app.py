@@ -26,10 +26,11 @@ from textual.widgets import Input
 from .box import TEXT, StyleWave, box_rect, box_width, build_style_pool
 from .card import ImageCard
 from .collage import Collage
-from .config import MAX_RENDERED_FILES, STYLE_STAGGER, SUPPORTED_EXTS
+from .config import FILTER_DIM, MAX_RENDERED_FILES, STYLE_STAGGER, SUPPORTED_EXTS
 from .convert import HALF, convert
 from .export import write_export
 from .fetch import enrich, fetch, meta_for
+from .filter import color_name, dominant_rgb, matches
 from .layout import LAYOUT_MODES, Layout
 from .models import Blob, FileId, Rect
 
@@ -58,6 +59,11 @@ def hover_tip(blob: "Blob | None") -> str | None:
         return " — ".join(parts)
     # ponytail: no scraped meta => bare filename stem, the cheapest useful label
     return os.path.splitext(os.path.basename(blob.fid.realpath))[0]
+
+
+def _dim_rgb(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Scale an RGB toward black for search non-matches (see config.FILTER_DIM)."""
+    return tuple(int(c * FILTER_DIM) for c in rgb)
 
 
 class _Grid:
@@ -91,10 +97,18 @@ class Canvas(Widget):
         self.tip: tuple[int, int, str] | None = None  # (cursor_x, cursor_y, text) hover tag
         self._tip_blob = None  # debounce: re-resolve meta only when the hovered blob changes
         self._tip_text: str | None = None  # cached label for _tip_blob
+        self.dimmed: set[int] = set()  # id(blob) of search non-matches (empty => no filter)
 
     def set_blobs(self, blobs: list) -> None:
         self.blobs = blobs
+        self.dimmed = set()  # new content => drop any stale filter (ids no longer valid)
         self._blob_cache = None  # content changed => rebuild the static layer
+
+    def set_filter(self, dimmed: set[int]) -> None:
+        """Mark which blobs the search filter dims; rebuilds the cached blob layer
+        (filter changes are user-paced, not per-frame, so an invalidate is cheap)."""
+        self.dimmed = dimmed
+        self._blob_cache = None
 
     def invalidate(self) -> None:
         self._blob_cache = None
@@ -116,6 +130,7 @@ class Canvas(Widget):
                 continue
             ab = blob.renderable
             link = blob.link or None  # OSC 8 hyperlink: whole blob clickable (Rich groups by link)
+            dim = id(blob) in self.dimmed  # search filter: non-matches render darkened
             for cy in range(ab.h):
                 ry = blob.rect.y + cy
                 if not 0 <= ry < h:
@@ -126,10 +141,12 @@ class Canvas(Widget):
                     if not 0 <= rx < w:
                         continue
                     pair = ab.cells[base + cx]  # (fg_top, bg_bottom)
-                    key = (pair, link)  # link varies per blob => part of the memo key
+                    key = (pair, link, dim)  # link + dim vary per blob => part of the memo key
                     st = styles.get(key)
                     if st is None:
                         fg, bg = pair
+                        if dim:
+                            fg, bg = _dim_rgb(fg), _dim_rgb(bg)
                         st = styles[key] = Style(color=Color.from_rgb(*fg),
                                                  bgcolor=Color.from_rgb(*bg), link=link)
                     grid[ry][rx] = (HALF, st)
@@ -229,19 +246,20 @@ class TuiTasteApp(App):
         ("w", "add_link", "Add cosmos link"),
         ("s", "export", "Save canvas"),
         ("m", "cycle_layout", "Layout mode"),
+        ("/", "search", "Search"),
     ]
     # overlay layer => the input floats over the canvas without resizing it
     # (a docked widget on `base` would shrink the canvas and trigger a relayout)
     CSS = """
     Screen { layers: base overlay; }
-    #link {
+    #link, #search {
         layer: overlay;
         dock: bottom;
         width: 100%;
         border: round $accent;
         display: none;
     }
-    #link.show { display: block; }
+    #link.show, #search.show { display: block; }
     """
 
     def __init__(self, folder: str = "./images", cell_aspect: float = 2.0,
@@ -282,11 +300,14 @@ class TuiTasteApp(App):
         self._arrow_gen = 0  # token: stale timer cb must not clear newer arrows
         self._reveal_timer = None  # retro top-down reveal interval (reload)
         self._reveal_gen = 0  # token: stale tick from a prior reveal must not mutate
+        self._color_names: dict[int, str] = {}  # id(blob) -> dominant color name (search)
 
     def compose(self) -> ComposeResult:
         yield self.canvas
         yield Input(id="link",
                     placeholder="paste cosmos link — enter to fetch, esc to cancel")
+        yield Input(id="search",
+                    placeholder="filter: tags / author / title / color — esc clears")
 
     def on_mount(self) -> None:
         self.canvas.focus()  # keep focus off the Input until `w` is pressed
@@ -339,6 +360,7 @@ class TuiTasteApp(App):
         self.layout.populate(self._scan())
         if self._mode_idx:  # keep the chosen arrangement across reloads (populate is scatter)
             self.layout.arrange(LAYOUT_MODES[self._mode_idx])
+        self._color_names.clear()  # fresh blobs => stale id()-keyed color names are gone
         self.canvas.set_blobs(self.layout.blobs)
         self._gen += 1
         self._convert_blobs(self.canvas.blobs, self._gen)
@@ -544,7 +566,49 @@ class TuiTasteApp(App):
         inp.remove_class("show")
         self.canvas.focus()
 
+    # --- search / filter (`/`): live-dim non-matching blobs by scraped metadata ---
+    def action_search(self) -> None:
+        inp = self.query_one("#search", Input)
+        inp.value = ""  # start a fresh search
+        inp.add_class("show")
+        inp.focus()
+        self._apply_filter("")  # empty => show all, then live-filter as they type
+
+    def _close_search(self, clear_filter: bool) -> None:
+        inp = self.query_one("#search", Input)
+        inp.value = ""
+        inp.remove_class("show")
+        self.canvas.focus()
+        if clear_filter:  # esc cancels; enter keeps the current view
+            self._apply_filter("")
+
+    def _haystack(self, blob: Blob) -> str:
+        """Blob's search text: scraped metadata + dominant color name (cached; the
+        color is derived from the in-memory renderable, so no decode on this path)."""
+        hay = blob.meta_text
+        if blob.renderable is not None:
+            name = self._color_names.get(id(blob))
+            if name is None:
+                name = self._color_names[id(blob)] = color_name(dominant_rgb(blob.renderable))
+            hay = f"{hay} {name}"
+        return hay
+
+    def _apply_filter(self, query: str) -> None:
+        if not query.strip() or self.layout is None:
+            self.canvas.set_filter(set())  # empty query => restore all
+        else:
+            self.canvas.set_filter({id(b) for b in self.canvas.blobs
+                                    if not matches(query, self._haystack(b))})
+        self.canvas.refresh()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "search":
+            self._apply_filter(event.value)  # live filter as the user types
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "search":
+            self._close_search(clear_filter=False)  # enter keeps the filtered view
+            return
         if self.read_only:
             return  # read-only: never fetch, even if a submit event slips through
         seen, urls = set(), []  # comma-separated, dedup duplicate links in one submit
@@ -560,6 +624,9 @@ class TuiTasteApp(App):
     def on_key(self, event: events.Key) -> None:
         if event.key == "escape" and self.query_one("#link", Input).has_class("show"):
             self._close_link()
+            event.stop()
+        elif event.key == "escape" and self.query_one("#search", Input).has_class("show"):
+            self._close_search(clear_filter=True)  # esc clears the filter, restores all
             event.stop()
 
     @work(thread=True)
