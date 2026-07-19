@@ -165,7 +165,7 @@ class Canvas(Widget):
 
 class TuiTasteApp(App):
     BINDINGS = [
-        ("q", "quit", "Quit"),
+        ("q", "to_landing", "Back / Quit"),
         ("ctrl+c", "quit", "Quit"),
         ("r", "refresh", "Rescan folder"),
         ("w", "add_link", "Add cosmos link"),
@@ -187,9 +187,12 @@ class TuiTasteApp(App):
     def __init__(self, folder: str = "./images", cell_aspect: float = 2.0,
                  seed: int | None = None, read_only: bool = False,
                  collages: list[Collage] | None = None, start: str | None = None,
+                 start_on_landing: bool = False, manifest_path: str | None = None,
                  **kwargs):
         super().__init__(**kwargs)
         self.read_only = read_only
+        self.start_on_landing = start_on_landing  # landing screen up; no folder chosen yet
+        self.manifest_path = manifest_path  # where NEW's add_collage writes
         if read_only:  # drop the `w` binding entirely — no way to open the add-link input
             self._bindings.key_to_bindings.pop("w", None)
         self.cell_aspect = cell_aspect
@@ -233,6 +236,16 @@ class TuiTasteApp(App):
         # tick the wave (and repaint) — also proves the event loop runs during
         # worker conversions (UI responsiveness, see test_threading)
         self.set_interval(STYLE_STAGGER, self._tick)
+        if self.start_on_landing:
+            from .landing import BootScreen, LandingScreen
+            self.push_screen(LandingScreen(self.manifest_path))
+            # boot systems-check plays over the landing, then dismisses to reveal
+            # it. Skip under reduced motion / headless so the landing is the
+            # active screen immediately (tests + a11y).
+            if not getattr(self, "is_headless", False) and \
+                    getattr(self, "animation_level", "full") != "none":
+                self.push_screen(BootScreen())
+            return  # defer scene build + enrich until a collage is chosen
         if self.canvas.size.width and self.canvas.size.height:
             self._ensure_scene(self.canvas.size.width, self.canvas.size.height)
         self._enrich_links(self.folder)  # backfill scraped info for legacy/url-only entries
@@ -348,6 +361,8 @@ class TuiTasteApp(App):
 
     # --- resize (debounced + generation-guarded) --------------------------------
     def on_resize(self, event: events.Resize) -> None:
+        if self.start_on_landing:
+            return  # landing screen up: a resize must not build a scene behind it
         w, h = event.size.width, event.size.height
         if self.layout is None:  # first real size => build the scene now
             self._ensure_scene(w, h)
@@ -385,6 +400,23 @@ class TuiTasteApp(App):
                 return i
         raise KeyError(f"unknown collage {name!r}")  # build_app validates first
 
+    def register_collage(self, c: Collage) -> None:
+        """Add a freshly-created collage so show_collage can find it. Idempotent
+        on an existing name."""
+        if not any(x.name == c.name for x in self.collages):
+            self.collages.append(c)
+
+    def unregister_collage(self, name: str) -> bool:
+        """Forget a collage by name. False if unknown. Keeps _collage_idx pointing
+        at the same collage (or clamps it when the list shrinks past the end)."""
+        idx = next((i for i, c in enumerate(self.collages) if c.name == name), None)
+        if idx is None:
+            return False
+        del self.collages[idx]
+        if idx < self._collage_idx or self._collage_idx >= len(self.collages):
+            self._collage_idx = max(0, self._collage_idx - 1)
+        return True
+
     def show_collage(self, name: str) -> bool:
         """Switch the live scene to the named collage. False (no mutation) if the
         name is unknown. The landing page calls this. Idempotent: re-showing the
@@ -392,6 +424,7 @@ class TuiTasteApp(App):
         idx = next((i for i, c in enumerate(self.collages) if c.name == name), None)
         if idx is None:
             return False
+        self.start_on_landing = False  # selection made: re-enable folder-dependent work
         if idx == self._collage_idx and self.layout is not None:
             return True  # already showing it
         self._collage_idx = idx
@@ -400,7 +433,18 @@ class TuiTasteApp(App):
         self._enrich_links(self.folder)  # backfill scraped info for this collage
         return True
 
+    def action_to_landing(self) -> None:
+        """`q`: in a collective, go back to the landing screen; on landing, quit."""
+        if self.start_on_landing:
+            self.exit()  # already on landing — q quits the app
+            return
+        from .landing import LandingScreen
+        self.start_on_landing = True  # re-enable landing guards (resize/refresh/add_link)
+        self.push_screen(LandingScreen(self.manifest_path))
+
     def action_refresh(self) -> None:
+        if self.start_on_landing:
+            return  # no folder chosen yet; don't build a scene behind the landing screen
         w, h = self.canvas.size.width, self.canvas.size.height
         if not (w and h):
             return
@@ -436,8 +480,8 @@ class TuiTasteApp(App):
 
     # --- add cosmos link (`w`): input box -> fetch worker -> refresh ------------
     def action_add_link(self) -> None:
-        if self.read_only:
-            return  # read-only mode: adding images disabled
+        if self.read_only or self.start_on_landing:
+            return  # read-only or no collage chosen yet: adding images disabled
         inp = self.query_one("#link", Input)
         inp.add_class("show")
         inp.focus()

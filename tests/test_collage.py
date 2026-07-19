@@ -12,7 +12,7 @@ import pytest
 from tui_taste.__main__ import build_app
 from tui_taste.app import TuiTasteApp
 from tui_taste.box import box_rect, box_width
-from tui_taste.collage import Collage, load_collages
+from tui_taste.collage import Collage, add_collage, load_collages, remove_collage
 from tui_taste.layout import Layout
 
 
@@ -66,14 +66,77 @@ def test_load_duplicate_names_first_kept(tmp_path):
     assert [c.folder for c in out] == [os.path.join(str(tmp_path), "1")]
 
 
+# --- add_collage writer -----------------------------------------------------
+
+def test_add_creates_missing_file(tmp_path):
+    p = str(tmp_path / "collages.json")
+    assert add_collage(p, "a", "collages_data/a") is True
+    assert json.loads(open(p).read()) == [{"name": "a", "folder": "collages_data/a"}]
+
+
+def test_add_appends(tmp_path):
+    p = _write(tmp_path, [{"name": "a", "folder": "x"}])
+    assert add_collage(p, "b", "y") is True
+    assert [e["name"] for e in json.loads(open(p).read())] == ["a", "b"]
+
+
+def test_add_duplicate_no_write(tmp_path):
+    p = _write(tmp_path, [{"name": "a", "folder": "x"}])
+    before = open(p).read()
+    assert add_collage(p, "a", "y") is False
+    assert open(p).read() == before  # untouched
+
+
+def test_add_blank_no_write(tmp_path):
+    p = str(tmp_path / "c.json")
+    assert add_collage(p, "", "y") is False
+    assert not os.path.exists(p)  # nothing created
+
+
+def test_add_malformed_unchanged(tmp_path):
+    p = _write(tmp_path, "{not a list")
+    before = open(p).read()
+    assert add_collage(p, "a", "y") == "malformed"
+    assert open(p).read() == before  # byte-for-byte unchanged
+
+
+# --- remove_collage writer --------------------------------------------------
+
+def test_remove_drops_entry(tmp_path):
+    p = _write(tmp_path, [{"name": "a", "folder": "x"}, {"name": "b", "folder": "y"}])
+    assert remove_collage(p, "a") is True
+    assert [e["name"] for e in json.loads(open(p).read())] == ["b"]
+
+
+def test_remove_absent_no_write(tmp_path):
+    p = _write(tmp_path, [{"name": "a", "folder": "x"}])
+    before = open(p).read()
+    assert remove_collage(p, "z") is False
+    assert open(p).read() == before
+
+
+def test_remove_missing_file(tmp_path):
+    assert remove_collage(str(tmp_path / "nope.json"), "a") is False
+
+
+def test_remove_malformed_unchanged(tmp_path):
+    p = _write(tmp_path, "{not a list")
+    before = open(p).read()
+    assert remove_collage(p, "a") == "malformed"
+    assert open(p).read() == before
+
+
 # --- build_app (-p) ---------------------------------------------------------
 
-def test_build_app_plain_ignores_manifest(tmp_path, monkeypatch):
-    # a manifest in cwd must NOT change the plain command
+def test_build_app_plain_opens_landing(tmp_path, monkeypatch):
+    # plain command now opens the landing page: manifest loaded for the LOAD list,
+    # start_on_landing set, manifest_path stored so NEW writes back to it.
     monkeypatch.chdir(tmp_path)
     _write(tmp_path, [{"name": "x", "folder": "y"}])
     app = build_app([])
-    assert app.folder == "./images" and app.collages == []
+    assert app.start_on_landing is True
+    assert [c.name for c in app.collages] == ["x"]
+    assert app.manifest_path == str(tmp_path / "collages.json")
 
 
 def test_build_app_p_opens_named(tmp_path):
@@ -130,6 +193,101 @@ async def test_show_collage_switches(make_image, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_f2_open_and_unknown(make_image, tmp_path):
+    from tui_taste.landing import LandingScreen
+    a = tmp_path / "ca"
+    a.mkdir()
+    make_image(name=str(a / "i.png"), size=(64, 64))
+    app = TuiTasteApp(collages=[Collage("uncdax", str(a))], start_on_landing=True,
+                      manifest_path=str(tmp_path / "collages.json"), seed=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        ls = app.screen
+        ls._run("bogus")               # unknown command: stays on landing
+        await pilot.pause()
+        assert isinstance(app.screen, LandingScreen)
+        ls._run("open uncdax")         # open existing: leaves landing
+        await pilot.pause()
+        assert app.start_on_landing is False
+        assert not isinstance(app.screen, LandingScreen)
+
+
+@pytest.mark.asyncio
+async def test_f2_new_creates(tmp_path):
+    mp = str(tmp_path / "collages.json")
+    app = TuiTasteApp(collages=[], start_on_landing=True, manifest_path=mp, seed=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.screen._run("new trip")
+        for _ in range(4):
+            await pilot.pause(0.1)
+        assert any(c.name == "trip" for c in app.collages)
+        assert os.path.isdir(os.path.join(str(tmp_path), "collectives_data", "trip"))
+
+
+@pytest.mark.asyncio
+async def test_f2_del_removes(tmp_path):
+    mp = _write(tmp_path, [{"name": "gone", "folder": "collectives_data/gone"}])
+    os.makedirs(os.path.join(str(tmp_path), "collectives_data", "gone"))
+    app = TuiTasteApp(collages=[Collage("gone", "x")], start_on_landing=True,
+                      manifest_path=mp, seed=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.screen._run("del gone")
+        await pilot.pause()
+        assert app.collages == []                        # forgotten in-app
+        assert load_collages(mp) == []                   # dropped from manifest
+        assert os.path.isdir(os.path.join(str(tmp_path),  # folder kept on disk
+                                          "collectives_data", "gone"))
+
+
+@pytest.mark.asyncio
+async def test_f2_new_rejects_path_traversal(tmp_path):
+    # `new ../evil` must not escape collectives_data/ or write a manifest entry
+    mp = str(tmp_path / "sub" / "collages.json")
+    os.makedirs(os.path.dirname(mp))
+    app = TuiTasteApp(collages=[], start_on_landing=True, manifest_path=mp, seed=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        for bad in ("../evil", "..", "a/b", "x\\y", ".hidden"):
+            app.screen._run(f"new {bad}")
+        for _ in range(4):
+            await pilot.pause(0.1)
+        assert app.collages == []                       # nothing registered
+        assert not os.path.exists(tmp_path / "evil")    # no dir escaped upward
+        assert not os.path.exists(mp)                    # no manifest written
+
+
+@pytest.mark.asyncio
+async def test_q_backs_to_landing_then_quits(make_image, tmp_path, monkeypatch):
+    from tui_taste.landing import LandingScreen
+    a = tmp_path / "ca"
+    a.mkdir()
+    make_image(name=str(a / "i.png"), size=(64, 64))
+    app = TuiTasteApp(collages=[Collage("uncdax", str(a))], start_on_landing=True,
+                      manifest_path=str(tmp_path / "collages.json"), seed=0)
+    async with app.run_test(size=(60, 20)) as pilot:
+        await pilot.pause()
+        assert isinstance(app.screen, LandingScreen)
+
+        app.show_collage("uncdax")   # enter a collective (mirrors _pick)
+        app.pop_screen()
+        await pilot.pause()
+        assert app.start_on_landing is False and app.layout is not None
+        assert not isinstance(app.screen, LandingScreen)
+
+        app.action_to_landing()      # q in a collective -> back to landing
+        await pilot.pause()
+        assert app.start_on_landing is True
+        assert isinstance(app.screen, LandingScreen)
+
+        calls = []                   # q on landing -> quit
+        monkeypatch.setattr(app, "exit", lambda *a, **k: calls.append(1))
+        app.action_to_landing()
+        assert calls == [1]
+
+
+@pytest.mark.asyncio
 async def test_after_fetch_skips_refresh_on_stale_folder(make_image, tmp_path, monkeypatch):
     a = make_image(name="a.png", size=(64, 64))
     app = TuiTasteApp(folder=str(a.parent), seed=0)
@@ -158,3 +316,36 @@ async def test_enrich_done_skips_refresh_on_stale_folder(make_image, tmp_path, m
         assert calls == []
         app._enrich_done(app.folder)
         assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_landing_scatters_names_and_click_opens(make_image, tmp_path):
+    """Every collective is scattered into the starfield as a clickable planet,
+    and clicking one's hit-box opens that collective (leaves the landing)."""
+    from rich.style import Style
+    from textual import events
+    from tui_taste.landing import LandingScreen
+
+    a, b = tmp_path / "ca", tmp_path / "cb"
+    a.mkdir()
+    b.mkdir()
+    make_image(name=str(a / "i.png"), size=(64, 64))
+    make_image(name=str(b / "j.png"), size=(64, 64))
+    app = TuiTasteApp(collages=[Collage("uncdax", str(a)), Collage("trip", str(b))],
+                      start_on_landing=True, manifest_path=str(tmp_path / "m.json"),
+                      seed=0)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        await pilot.pause()  # let the after-refresh scatter settle
+        assert isinstance(app.screen, LandingScreen)
+        flair = app.screen.query_one("#flair")
+        assert {n for _, _, n, _ in flair._hits} == {"uncdax", "trip"}  # all placed
+
+        y, x, name, _ = next(h for h in flair._hits if h[2] == "trip")
+        flair.on_click(events.Click(
+            flair, x=x, y=y, delta_x=0, delta_y=0, button=1,
+            shift=False, meta=False, ctrl=False,
+            screen_x=x, screen_y=y, style=Style()))
+        await pilot.pause()
+        assert app.start_on_landing is False           # click opened the collective
+        assert app.folder == str(b)

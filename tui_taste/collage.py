@@ -56,3 +56,60 @@ def load_collages(path: str) -> list[Collage]:
         seen.add(name)
         out.append(Collage(name=name, folder=os.path.join(base, folder)))
     return out
+
+
+def add_collage(path: str, name: str, folder: str) -> str | bool:
+    """Append {name, folder} to the manifest at `path`.
+
+    Returns True on success; False on blank/duplicate name (no write); the string
+    "malformed" if the existing file is present but not a valid manifest array
+    (no write — caller must not clobber unknown data). `folder` is stored as given
+    (relative to the manifest dir, matching load_collages resolution). Missing file
+    => create with a single entry. Write is atomic (temp + os.replace).
+    """
+    if not (isinstance(name, str) and name and isinstance(folder, str) and folder):
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        data = []  # truly absent: create it
+    except (OSError, json.JSONDecodeError):
+        return "malformed"  # present but unreadable — never overwrite unknown data
+    if not isinstance(data, list):
+        return "malformed"
+    for entry in data:
+        if not isinstance(entry, dict):
+            return "malformed"
+        if entry.get("name") == name:
+            return False  # duplicate name — no write
+    data.append({"name": name, "folder": folder})
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)  # atomic: a crash mid-write can't corrupt the manifest
+    return True
+
+
+def remove_collage(path: str, name: str) -> str | bool:
+    """Drop the entry named `name` from the manifest. True on success; False if no
+    such name; "malformed" if the file is present but not a valid manifest array
+    (no write). The image folder is left on disk — deletion only forgets the
+    manifest entry. Write is atomic (temp + os.replace)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return False
+    except (OSError, json.JSONDecodeError):
+        return "malformed"
+    if not isinstance(data, list) or any(not isinstance(e, dict) for e in data):
+        return "malformed"
+    kept = [e for e in data if e.get("name") != name]
+    if len(kept) == len(data):
+        return False  # name absent — no write
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(kept, f, indent=2)
+    os.replace(tmp, path)
+    return True

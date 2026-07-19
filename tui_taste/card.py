@@ -137,4 +137,6 @@ class ImageCard(ModalScreen):
             webbrowser.open(self.link)
 
     def on_click(self, event: events.Click) -> None:
-        self.dismiss()  # click outside the card dismisses
+        # ponytail: rapid clicks fire on_click again after pop; only dismiss if still on top
+        if self.is_current:
+            self.dismiss()  # click outside the card dismisses

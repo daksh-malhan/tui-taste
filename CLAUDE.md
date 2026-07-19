@@ -1,0 +1,92 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Commands
+
+```bash
+pip install -e ".[dev]"      # dev install (Python ≥ 3.11; textual, pillow)
+pytest -q                    # all tests
+pytest tests/test_layout.py -q            # single file
+pytest tests/test_layout.py::test_name    # single test
+ruff check .                 # lint (line-length 100)
+python -m tui_taste [FOLDER] # run (default FOLDER=./images); or `tui-taste` after install
+python -m tui_taste.fetch <cosmos-url> ...   # scrape+download an image standalone
+```
+
+`pytest` uses `asyncio_mode=auto` — async test funcs run without an explicit marker.
+
+Run flags: `--cell-aspect FLOAT` (cell h:w, default 2.0), `--seed INT` (deterministic
+layout/wave), `--read`/`-read` (disable `w` add-link), `-p NAME` (open a manifest collage
+directly, skipping the landing page), `--collages PATH` (manifest, default `./collages.json`).
+Env override: `TUI_TASTE_TEXT=hello` sets the default center-box text.
+
+## Architecture
+
+Textual TUI that scatters folder images as full-color half-block ASCII "blobs" across one
+full-screen canvas, with a wave-animated center text box on top. The pipeline is
+**scan → size → place → convert(worker) → composite**.
+
+### Single-canvas render model
+`app.py` has ONE `Canvas` widget; **paint order is z-order**. Per frame it composites in
+`Canvas.grid()`: cached blob layer → retro reveal mask → center box (always on top,
+repainted every tick for the wave) → post-upload arrows. The blob layer (`_blob_layer`) is
+expensive (one Rich `Style` per cell) so it's cached and only rebuilt on content/size change
+via `set_blobs()`/`invalidate()`; the box paints on a per-frame copy. Don't move box/arrow
+painting into the cached layer.
+
+### Cluster layering (modules map to build clusters, referenced in comments/PLAN.md)
+- **config.py** — all tunable constants in one place: `RAMP`, blob size/cap, cache sizes,
+  box geometry (derived from `TEXT`), style timing, `SUPPORTED_EXTS`. Change a knob here.
+- **models.py** — `Rect` (half-open geometry), `Blob` (mutable: rect/renderable filled in
+  over its lifetime; `w_frac` persists the width fraction so resize rescales proportionally),
+  `FileId` (realpath + mtime_ns — the cache identity key).
+- **convert.py** — image → `AsciiBlob`. Each cell packs TWO vertical pixels via `▀` (fg=top,
+  bg=bottom) → double vertical resolution. Two-tier `@lru_cache`: `decode_cache(fid)` (decoded
+  RGB) → `render_cache(fid, aw, ah)` (sized blob). **Color system is NOT a cache key** — cells
+  hold raw 24-bit RGB, Rich downgrades at render time. `decoded_size` reads header only (no
+  full decode on the app thread).
+- **freelist.py** — MaxRects free-list. Free rects may overlap; invariants: no free rect hits
+  an occupied rect, every empty cell is covered. `check()` is test-only.
+- **layout.py** — sizing (% of term width, triangular-biased small, aspect + dual clamp +
+  `clamp_cells`), placement (free-list candidates → `_spread` farthest-from-placed → stacking
+  fallback when full → deferred), and the **≤25% box-coverage invariant** asserted after every
+  layout-affecting op.
+- **box.py** — center box geometry, a fixed 50-style pool (10 WCAG-≥4.5:1 colors × 5 attr sets),
+  and `StyleWave` (per-letter ripple, deterministic in cycle index + rng seed).
+
+### Threading contract (critical)
+Conversions run on Textual `@work(thread=True)` workers. Workers **only read files and return
+immutable results**; ALL mutation happens on the app thread via `call_from_thread`. Every
+scene rebuild bumps `self._gen`; worker results tagged with a stale gen are discarded
+(`_apply_results`). Jobs carry an immutable snapshot `(token, fid, w, h)` — never read a live
+`Blob`'s mutable fields in a worker. Same pattern guards `_fetch_link` and `_enrich_links`
+(capture `folder` on the app thread pre-dispatch; bail on `_apply` if the user switched
+collage mid-flight). Timers use generation tokens too (`_arrow_gen`, `_reveal_gen`) because
+`timer.stop()` can't cancel an already-queued callback.
+
+### Multi-page collages
+`collage.py` reads/writes `collages.json` (list of `{name, folder}`, folder relative to the
+manifest dir; load is all-or-nothing, write is atomic temp+`os.replace`). Plain launch shows
+`landing.py` — a `BootScreen` systems-check (skipped on any key / under reduced motion /
+headless) hands off to `LandingScreen`, a command-driven flight deck (NAV REGISTRY of
+collages, live DEEP FIELD orbital plot with clickable planets, SYSTEMS telemetry, COMMAND
+prompt). Commands `open`/`new`/`del`/`ls`/`rand`/`help`/`quit` (each with short aliases);
+`new` creates folder-then-manifest-entry, `open`/planet-click switch scene via
+`App.show_collage`. `-p NAME` bypasses landing and fails loud if the name is absent. The
+`start_on_landing` flag gates folder-dependent work (resize/refresh/add-link no-op while the
+landing screen is up).
+
+### Fetch & cards
+`fetch.py` scrapes cosmos.so element pages: `og:image` → cdn uuid (filename), JSON-LD
+`ImageObject` + `og:description` → metadata stored in `links.json` (`{uuid: meta}`) beside the
+images. `_LINKS_LOCK` serializes the read-modify-write since the fetch worker and launch
+`enrich` worker both write it. Dedup is by uuid; downloads native-res lossless PNG. A blob's
+`link` (set from `links.json`) makes it clickable → `card.py` `ImageCard` modal (full ASCII
+image + scraped details, themed to the image's dominant color).
+
+## Notes
+- `PLAN.md`, `PLAN-REVIEW-LOG.md`, `design.md`, and `docs/superpowers/specs/` hold the original
+  spec/design rationale — consult them for intent behind a cluster.
+- Unreadable/corrupt images are skipped-and-logged, never fatal; empty folder → empty canvas.
+- Comments tagged `ponytail:` mark deliberate simplifications with their upgrade path.

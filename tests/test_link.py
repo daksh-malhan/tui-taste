@@ -143,3 +143,38 @@ def test_click_on_box_does_not_open(tmp_path):
 
     import asyncio
     asyncio.run(run())
+
+
+def test_rapid_clicks_on_card_dont_crash(tmp_path):
+    """Regression: clicking a card faster than it repaints fired on_click again
+    after the pop, double-popping and raising ScreenStackError. The is_current
+    guard must swallow the extra clicks."""
+    from rich.style import Style
+    from textual import events
+    from tui_taste.card import ImageCard
+    from tui_taste.config import SUPPORTED_EXTS
+    from tui_taste.app import TuiTasteApp
+
+    src = next(p for p in Path("images").iterdir() if p.suffix.lower() in SUPPORTED_EXTS)
+    (tmp_path / "img1.png").write_bytes(src.read_bytes())
+    _record_meta(tmp_path, "img1", {"url": "https://www.cosmos.so/e/7", "author": "a"})
+
+    async def run():
+        app = TuiTasteApp(folder=str(tmp_path))
+        async with app.run_test(size=(60, 16)) as pilot:
+            await pilot.pause()
+            r = app.layout.blobs[0].rect
+            await pilot.click(app.canvas, offset=(r.x, r.y))
+            await pilot.pause()
+            card = app.screen
+            assert isinstance(card, ImageCard)
+            for _ in range(3):  # extra clicks arriving after the first dismiss
+                card.on_click(events.Click(
+                    card, x=1, y=1, delta_x=0, delta_y=0, button=1,
+                    shift=False, meta=False, ctrl=False,
+                    screen_x=1, screen_y=1, style=Style()))
+            await pilot.pause()
+            assert not isinstance(app.screen, ImageCard)  # dismissed once, no crash
+
+    import asyncio
+    asyncio.run(run())

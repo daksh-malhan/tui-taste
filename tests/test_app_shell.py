@@ -14,5 +14,5 @@ async def test_app_starts_and_quits(tmp_path):
         # empty canvas renders without error (no blobs/box yet)
         await pilot.pause()
         assert canvas.render() is not None
-        await pilot.press("q")
+        await pilot.press("ctrl+c")  # q now backs to landing; ctrl+c is the hard quit
     assert app.return_code == 0
