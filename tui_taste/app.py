@@ -33,6 +33,7 @@ from .fetch import enrich, fetch, meta_for
 from .filter import color_name, dominant_rgb, matches
 from .layout import LAYOUT_MODES, Layout
 from .models import Blob, FileId, Rect
+from .stats import StatsScreen, aggregate
 
 log = logging.getLogger("tui_taste")
 
@@ -247,6 +248,7 @@ class TuiTasteApp(App):
         ("s", "export", "Save canvas"),
         ("m", "cycle_layout", "Layout mode"),
         ("/", "search", "Search"),
+        ("t", "stats", "Collage stats"),
     ]
     # overlay layer => the input floats over the canvas without resizing it
     # (a docked widget on `base` would shrink the canvas and trigger a relayout)
@@ -582,15 +584,34 @@ class TuiTasteApp(App):
         if clear_filter:  # esc cancels; enter keeps the current view
             self._apply_filter("")
 
+    # --- stats (`t`): aggregate this collage's scraped metadata into an overlay --
+    def action_stats(self) -> None:
+        """Count authors / tags / dominant colors over the current blobs and show
+        the overlay. Reads run on the app thread: `meta_for` is a small cached
+        sidecar read and the colors come from the already-rendered blobs."""
+        if self.layout is None:
+            return  # no scene yet (no canvas size / landing up): nothing to count
+        metas, colors = [], []
+        for blob in self.canvas.blobs:
+            if blob.fid is not None:
+                metas.append(meta_for(blob.fid.realpath))
+            if blob.renderable is not None:
+                colors.append(self._color_name(blob))
+        self.push_screen(StatsScreen(aggregate(metas, colors)))
+
+    def _color_name(self, blob: Blob) -> str:
+        """Cached dominant-color name for a rendered blob (shared by search + stats)."""
+        name = self._color_names.get(id(blob))
+        if name is None:
+            name = self._color_names[id(blob)] = color_name(dominant_rgb(blob.renderable))
+        return name
+
     def _haystack(self, blob: Blob) -> str:
         """Blob's search text: scraped metadata + dominant color name (cached; the
         color is derived from the in-memory renderable, so no decode on this path)."""
         hay = blob.meta_text
         if blob.renderable is not None:
-            name = self._color_names.get(id(blob))
-            if name is None:
-                name = self._color_names[id(blob)] = color_name(dominant_rgb(blob.renderable))
-            hay = f"{hay} {name}"
+            hay = f"{hay} {self._color_name(blob)}"
         return hay
 
     def _apply_filter(self, query: str) -> None:
