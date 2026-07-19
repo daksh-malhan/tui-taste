@@ -29,7 +29,7 @@ from .collage import Collage
 from .config import MAX_RENDERED_FILES, STYLE_STAGGER, SUPPORTED_EXTS
 from .convert import HALF, convert
 from .export import write_export
-from .fetch import enrich, fetch
+from .fetch import enrich, fetch, meta_for
 from .layout import LAYOUT_MODES, Layout
 from .models import Blob, FileId, Rect
 
@@ -40,6 +40,24 @@ Cell = tuple[str, Style]
 # retro-TV reveal: paint top-down one row at a time on reload (`r`)
 REVEAL_STEP = 0.012        # seconds between rows — visible but not painful
 REVEAL_ROWS_PER_STEP = 1   # rows revealed per tick
+
+TIP_STYLE = Style(color=Color.from_rgb(20, 20, 20),  # dark ink on a pale chip —
+                  bgcolor=Color.from_rgb(230, 230, 230), bold=True)  # reads over any blob
+
+
+def hover_tip(blob: "Blob | None") -> str | None:
+    """The floating hover label for a blob: ``author — title`` from scraped meta,
+    whichever of the two exists, else the bare filename. ``None`` when the blob is
+    absent or not yet placed/rendered (nothing to point at)."""
+    if blob is None or blob.rect is None or blob.renderable is None or blob.fid is None:
+        return None
+    meta = meta_for(blob.fid.realpath)
+    parts = [p for p in ((meta.get("author") or "").strip(),
+                         (meta.get("title") or "").strip()) if p]
+    if parts:
+        return " — ".join(parts)
+    # ponytail: no scraped meta => bare filename stem, the cheapest useful label
+    return os.path.splitext(os.path.basename(blob.fid.realpath))[0]
 
 
 class _Grid:
@@ -70,6 +88,9 @@ class Canvas(Widget):
         self.arrows: list[tuple[int, int, str, Style]] = []  # (x,y,glyph,style) overlay
         self.arrow_visible = True  # blink: app toggles this each tick
         self.reveal_rows: int | None = None  # retro reveal: rows shown from top (None=all)
+        self.tip: tuple[int, int, str] | None = None  # (cursor_x, cursor_y, text) hover tag
+        self._tip_blob = None  # debounce: re-resolve meta only when the hovered blob changes
+        self._tip_text: str | None = None  # cached label for _tip_blob
 
     def set_blobs(self, blobs: list) -> None:
         self.blobs = blobs
@@ -128,7 +149,22 @@ class Canvas(Widget):
                 for ax, ay, glyph, st in self.arrows:  # pointers, on top of all
                     if 0 <= ax < w and 0 <= ay < h:
                         grid[ay][ax] = (glyph, st)
+            if self.tip is not None:  # hover tag: top-most, on the per-frame copy only
+                self._paint_tip(grid, w, h)
         return grid
+
+    def _paint_tip(self, grid: list[list[Cell]], w: int, h: int) -> None:
+        """One-line hover label near the cursor, clamped on-screen and truncated
+        to the canvas width. Painted on the copy — never the cached blob layer."""
+        x, y, text = self.tip
+        text = f" {text} "[:w]  # a little breathing room so the chip reads as a tag
+        ty = y + 1 if y + 1 < h else y - 1  # below the cursor, or above near the edge
+        if not 0 <= ty < h:
+            return
+        tx = max(0, min(x, w - len(text)))  # keep the whole chip on-screen
+        for i, ch in enumerate(text):
+            if 0 <= tx + i < w:
+                grid[ty][tx + i] = (ch, TIP_STYLE)
 
     def _paint_box(self, grid: list[list[Cell]], w: int, h: int) -> None:
         box = box_rect(w, h, box_width(self.text))
@@ -154,15 +190,35 @@ class Canvas(Widget):
                 return blob
         return None
 
+    def _in_box(self, x: int, y: int) -> bool:  # box paints over blobs => swallows the pointer
+        box = box_rect(self.size.width, self.size.height, box_width(self.text))
+        return box.x <= x < box.x + box.w and box.y <= y < box.y + box.h
+
     def on_click(self, event: events.Click) -> None:
         # click a scraped image => open its info card (any mouse-reporting terminal)
-        box = box_rect(self.size.width, self.size.height,  # box paints over blobs => swallows clicks
-                       box_width(self.text))
-        if box.x <= event.x < box.x + box.w and box.y <= event.y < box.y + box.h:
+        if self._in_box(event.x, event.y):
             return
         blob = self._blob_at(event.x, event.y)
         if blob and blob.link:
             self.app.push_screen(ImageCard(blob, (self.size.width, self.size.height)))
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        # lightweight preview: a floating tag with the blob's author/title, shown
+        # before the click-to-open card. Box overlay wins, matching on_click.
+        blob = None if self._in_box(event.x, event.y) else self._blob_at(event.x, event.y)
+        if blob is not self._tip_blob:  # debounce the meta_for disk read to blob changes
+            self._tip_blob = blob
+            self._tip_text = hover_tip(blob)
+        tip = (event.x, event.y, self._tip_text) if self._tip_text else None
+        if tip != self.tip:
+            self.tip = tip
+            self.refresh()
+
+    def on_leave(self, event: events.Leave) -> None:
+        if self.tip is not None:  # cursor left the canvas => drop the tag
+            self.tip = None
+            self._tip_blob = self._tip_text = None
+            self.refresh()
 
 
 class TuiTasteApp(App):
