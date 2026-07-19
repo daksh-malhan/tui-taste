@@ -7,7 +7,8 @@ import random
 
 from .config import BLOB_W_PCT, CELL_ASPECT, MIN_CELL
 from .convert import clamp_cells, decoded_size
-from .fetch import link_for
+from .fetch import meta_for
+from .filter import search_text
 from .freelist import FreeList
 from .models import Blob, FileId, Rect
 
@@ -155,7 +156,9 @@ class Layout:
             return None
         b = Blob(fid=fid, src_w=sw, src_h=sh, rect=None, stacked=False, renderable=None)
         b.w_frac = frac
-        b.link = link_for(fid.realpath)
+        meta = meta_for(fid.realpath)  # one read: url (link) + text (search haystack)
+        b.link = meta.get("url", "")
+        b.meta_text = search_text(meta)
         return b
 
     def _rebuild_freelist(self) -> None:
@@ -190,7 +193,9 @@ class Layout:
         sw, sh = decoded_size(fid)
         blob.fid = fid
         blob.src_w, blob.src_h = sw, sh
-        blob.link = link_for(fid.realpath)
+        meta = meta_for(fid.realpath)
+        blob.link = meta.get("url", "")
+        blob.meta_text = search_text(meta)
         blob.rect, blob.stacked, blob.renderable = None, False, None
         self._rebuild_freelist()  # the old rect is now free
         if sw and sh:

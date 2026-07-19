@@ -62,3 +62,4 @@ class Blob:
     renderable: object | None
     w_frac: float = 0.0  # persisted % of term width => rescales proportionally on resize
     link: str = ""  # clickable target (cosmos source / cdn url); "" => not clickable
+    meta_text: str = ""  # lowercased scraped text (title/author/tags/desc) for search
