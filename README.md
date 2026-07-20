@@ -12,9 +12,9 @@
 tui-taste scatters a folder of images across one full-screen terminal canvas as
 per-pixel, 24-bit color ASCII "blobs" — no image protocol, no sixel, just half-block
 glyphs. Each folder is a **collage**; launch drops you on a retrofuturistic flight-deck
-landing page where you open, create, and switch between them. Images scraped from
-[cosmos.so](https://cosmos.so) become clickable, opening a detail card with their
-scraped metadata.
+landing page where you open, create, and switch between them. Images and videos scraped
+from [cosmos.so](https://cosmos.so) or pulled from [archive.org](https://archive.org)
+become clickable, opening a detail card with their scraped metadata.
 
 ![tui-taste rendering an image collage in the terminal](docs/screenshot.png)
 
@@ -52,8 +52,10 @@ Flags:
 
 Env: `TUI_TASTE_TEXT=hello` overrides the center-box text.
 
-Supported images: png, jpg/jpeg, gif, bmp, webp, tiff. Unreadable or corrupt files are
-skipped and logged, never fatal. An empty folder gives an empty canvas — the app still runs.
+Supported images: png, jpg/jpeg, gif, bmp, webp, tiff. Video arrives via archive.org
+ingestion (playback needs `ffmpeg`, bundled through `imageio-ffmpeg`). Unreadable or
+corrupt files are skipped and logged, never fatal. An empty folder gives an empty
+canvas — the app still runs.
 
 ## Landing page
 
@@ -71,6 +73,7 @@ Type commands into the prompt:
 | `open <name>` / `o` | open a collage |
 | `new <name>` / `n` | create one (makes the folder + manifest entry) |
 | `del <name>` / `rm` | remove from the manifest (keeps images) |
+| `arch <query> [-n N]` / `a` | survey archive.org, import N hits (default 20) into a new collage |
 | `ls` | list collages |
 | `rand` | jump to a random one |
 | `help` / `?` | flight manual |
@@ -83,13 +86,13 @@ Type commands into the prompt:
 | Key | Action |
 |-----|--------|
 | `r` | rescan folder (add new, re-convert modified, drop deleted) |
-| `w` | add a cosmos.so link (scrapes + downloads the image) — disabled with `--read` |
+| `w` | add a link — cosmos.so (downloads the image) or an archive.org item (registers it, cached remotely) — disabled with `--read` |
 | `/` | search: filter blobs by tag / author / title / color; non-matches dim (`esc` clears) |
 | `m` | cycle layout: scatter → grid → color-sorted (hue gradient wall) |
 | `t` | collage stats: top authors, tag cloud, dominant-color histogram (`esc` closes) |
 | `s` | save the composited canvas to `tui-taste-<timestamp>.txt` (ANSI colored) + `.plain.txt` |
-| hover image | floating tag with its author — title |
-| click image | open its detail card (when the blob has a scraped link) |
+| hover blob | floating tag with its author — title, and `· video` when it's a video |
+| click blob | open its detail card (when the blob has a link) — video cards play their frames |
 | `q` | back to the landing page |
 | Ctrl-C | quit |
 | resize | re-lay-out the scene (debounced) |
@@ -115,6 +118,22 @@ Top authors, a frequency-weighted tag cloud, and a dominant-color histogram. Fre
 drives weight and color, not glyph size — a cell is a cell:
 
 ![Stats overlay showing authors, tag cloud and color histogram](docs/stats.png)
+
+## Videos & archive.org
+
+Beyond images, tui-taste ingests **video** and pulls straight from
+[archive.org](https://archive.org). A video sits on the canvas as its poster still with a
+`▶` badge on the top-right corner; hovering names it as a video, and opening its card
+plays the decoded frames in place.
+
+![A video blob with its play badge, a "· video" hover tag, and its card animating the decoded clip](docs/video-demo.gif)
+
+Remote items are never written into your image folders. `arch <query>` surveys archive.org
+from the flight deck, spins up a new collage named for the query, and imports the hits —
+each cached as a normalized raster under `~/.cache/tui-taste` and rendered on the canvas.
+Nothing but a `links.json` registry lands in the collage folder.
+
+![The `arch` command surveying archive.org and rendering the imported illustrations as blobs](docs/arch-demo.gif)
 
 ## How it works
 
@@ -143,7 +162,9 @@ python -m tui_taste.fetch <cosmos-url> ...
 ```
 
 Downloads the native-res lossless PNG into the folder and records its metadata in
-`links.json` beside the images. Dedup is by image uuid.
+`links.json` beside the images. Dedup is by image uuid. An archive.org item URL is
+recognized too: it records a remote `links.json` entry (image or video) rather than
+downloading — the raster is cached under `~/.cache/tui-taste` on first render.
 
 ## Develop
 
@@ -173,4 +194,4 @@ MIT. See [LICENSE](LICENSE).
 
 ---
 
-**Topics:** `tui` `terminal` `ascii-art` `textual` `python` `image-viewer` `collage` `cli`
+**Topics:** `tui` `terminal` `ascii-art` `textual` `python` `image-viewer` `collage` `cli` `video` `archive-org`
