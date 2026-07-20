@@ -21,7 +21,7 @@ layout/wave), `--read`/`-read` (disable `w` add-link), `-p NAME` (open a manifes
 directly, skipping the landing page), `--collages PATH` (manifest, default `./collages.json`).
 Env override: `TUI_TASTE_TEXT=hello` sets the default center-box text.
 
-In-collage keys: `r` rescan, `w` add-link, `/` search-filter, `m` cycle layout mode,
+In-collage keys: `r` rescan, `w` add-link (cosmos or archive.org), `/` search-filter, `m` cycle layout mode,
 `t` stats overlay, `s` export canvas, `q` back to landing. All except `r`/`w` are
 gated on `start_on_landing` too — see the landing-gate note under Multi-page collages.
 
@@ -51,6 +51,13 @@ painting into the cached layer.
   RGB) → `render_cache(fid, aw, ah)` (sized blob). **Color system is NOT a cache key** — cells
   hold raw 24-bit RGB, Rich downgrades at render time. `decoded_size` reads header only (no
   full decode on the app thread).
+- **cache.py** — URL-keyed raster cache under `~/.cache/tui-taste` (`XDG_CACHE_HOME` honored)
+  for **remote items**: nothing remote is ever written into the user's images folder. The
+  raster is stored ONCE at the blob cell cap (`2 * MAX_BLOB_CELLS` pixels, since a cell is two
+  vertical pixels), so every render downscales and never upscales. Write is temp + `os.replace`;
+  `cached()` does a header/trailer-only integrity check on the app thread and discards a
+  partial file so it self-heals into a refetch. `fetch_and_store` is worker-thread only.
+  Because the cache writes a real file, `FileId.of(cache_path)` keeps the whole pipeline intact.
 - **freelist.py** — MaxRects free-list. Free rects may overlap; invariants: no free rect hits
   an occupied rect, every empty cell is covered. `check()` is test-only.
 - **layout.py** — sizing (% of term width, triangular-biased small, aspect + dual clamp +
@@ -87,9 +94,12 @@ manifest dir; load is all-or-nothing, write is atomic temp+`os.replace`). Plain 
 headless) hands off to `LandingScreen`, a command-driven flight deck (NAV REGISTRY of
 collages, live DEEP FIELD orbital plot with clickable planets, SYSTEMS telemetry, COMMAND
 prompt). Commands `open`/`new`/`del`/`arch`/`ls`/`rand`/`help`/`quit` (each with short
-aliases); `arch QUERY [N]` (alias `a`, N default 20) makes a collage named for the
+aliases); `arch QUERY [-n N]` (alias `a`, N default 20) makes a collage named for the
 sanitized query via the same `_make_collage` order `new` uses, then imports archive.org
-hits into its links.json on a thread worker and stays on the deck;
+hits into its links.json on a thread worker and stays on the deck. The worker polls
+`should_stop` between items (survey generation token + `App.shutting_down`) so `quit`
+during a long survey is not a multi-minute hang; a survey that finds nothing rolls its
+collective back out of the manifest;
 `new` creates folder-then-manifest-entry, `open`/planet-click switch scene via
 `App.show_collage`. `-p NAME` bypasses landing and fails loud if the name is absent. The
 `start_on_landing` flag gates folder-dependent work (resize/refresh/add-link no-op while the
@@ -104,10 +114,20 @@ deck, so an unguarded action happily filters/exports a view the user isn't looki
 images. `_LINKS_LOCK` serializes the read-modify-write since the fetch worker and launch
 `enrich` worker both write it. Dedup is by uuid; downloads native-res lossless PNG.
 `ingest(url, dest)` is the entry point `w` uses: an archive.org item URL records a
-links.json entry only (`{url, kind, src, poster, author, title, tags, date, source}`,
-keyed by identifier, `kind` = image|video from mediatype/files) and returns
-`(None, was_new)` — nothing lands in the images folder; anything else falls through to
-the cosmos `fetch`. `archive_search`/`import_search` back the landing `arch` command. A blob's
+links.json entry only and returns `(None, was_new)` — nothing lands in the images folder;
+anything else falls through to the cosmos `fetch`. `archive_search`/`import_search` back the
+landing `arch` command (`arch QUERY [-n N]` — the count needs the explicit
+`-n` marker, since numeric queries like `apollo 11` are the norm).
+
+links.json is therefore also the **remote item registry**: an entry carrying `src` is remote
+(`{url, kind: "image"|"video", src, poster, author, title, tags, date, source}`, keyed by the
+archive.org identifier) and has no file in the folder — `App._scan` resolves it through
+`cache.py` (miss => worker fetch, the item appears a frame later) and hangs the entry on
+`Blob.meta`, since a cached raster has no links.json beside it. `src` presence is the single
+remote marker: `_needs_enrich` skips those entries, `_scan_remote` picks them up. A `video`
+blob paints a play badge on its top-right cell (per-frame in `Canvas.grid()`, never in the
+cached layer), reads `· video` on hover, and animates decoded frames inside its card
+(`card.video_frames`, bounded + generation-token stop). A blob's
 `link` (set from `links.json`) makes it clickable → `card.py` `ImageCard` modal (full ASCII
 image + scraped details, themed to the image's dominant color).
 

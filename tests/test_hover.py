@@ -10,9 +10,9 @@ _IMG = next(p for p in Path("images").iterdir()
             if p.suffix.lower() in {".png", ".jpg", ".jpeg"})
 
 
-def _blob(rect, link="", fid=None):
+def _blob(rect, link="", fid=None, meta=None):
     b = Blob(fid=fid or FileId("x", 0), src_w=9, src_h=9, rect=rect,
-             stacked=False, renderable=None, link=link)
+             stacked=False, renderable=None, link=link, meta=meta)
     b.renderable = type("R", (), {"w": rect.w if rect else 0,
                                   "h": rect.h if rect else 0})()
     return b
@@ -44,6 +44,35 @@ def test_hover_tip_falls_back_to_filename(tmp_path):
     # no metadata recorded => bare filename stem, never empty
     fid = FileId(str(tmp_path / "lonely.png"), 0)
     assert hover_tip(_blob(Rect(0, 0, 4, 4), fid=fid)) == "lonely"
+
+
+# --- media type (remote items carry their registry entry on the blob) --------
+
+def test_hover_tip_marks_a_video(tmp_path):
+    meta = {"url": "u", "kind": "video", "author": "lumiere", "title": "Arrival"}
+    fid = FileId(str(tmp_path / "cached.png"), 0)
+    assert hover_tip(_blob(Rect(0, 0, 4, 4), fid=fid, meta=meta)) == "lumiere — Arrival · video"
+
+
+def test_hover_tip_leaves_a_remote_image_unmarked(tmp_path):
+    # image is the default kind: the ladder is untouched, only video is called out
+    meta = {"url": "u", "kind": "image", "author": "ada", "title": "Analytical"}
+    fid = FileId(str(tmp_path / "cached.png"), 0)
+    assert hover_tip(_blob(Rect(0, 0, 4, 4), fid=fid, meta=meta)) == "ada — Analytical"
+
+
+def test_hover_tip_marks_a_video_with_no_scraped_names(tmp_path):
+    fid = FileId(str(tmp_path / "cached.png"), 0)
+    tip = hover_tip(_blob(Rect(0, 0, 4, 4), fid=fid, meta={"url": "u", "kind": "video"}))
+    assert tip == "cached · video"  # filename fallback still applies, then the type
+
+
+def test_hover_tip_prefers_blob_meta_over_the_sidecar(tmp_path):
+    # a cached remote raster has no links.json beside it — the entry rides along
+    _record_meta(tmp_path, "cached", {"url": "u", "author": "wrong"})
+    fid = FileId(str(tmp_path / "cached.png"), 0)
+    meta = {"url": "u", "kind": "image", "author": "right"}
+    assert hover_tip(_blob(Rect(0, 0, 4, 4), fid=fid, meta=meta)) == "right"
 
 
 # --- hit-testing + paint over the canvas -------------------------------------

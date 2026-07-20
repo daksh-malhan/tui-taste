@@ -27,7 +27,7 @@ def test_scrape_extracts_fields():
 def test_enrich_backfills_legacy_entry(tmp_path, monkeypatch):
     # a legacy url-only entry gets re-scraped and upgraded in place
     _record_link(tmp_path, "0bc", "https://www.cosmos.so/e/602488839")
-    monkeypatch.setattr("tui_taste.fetch._get", lambda url: _PAGE.encode())
+    monkeypatch.setattr("tui_taste.fetch.http_get", lambda url: _PAGE.encode())
     n = enrich(tmp_path)
     assert n == 1
     assert meta_for(str(tmp_path / "0bc.png"))["author"] == "adrgao"
@@ -41,7 +41,7 @@ def test_enrich_dataless_page_marked_not_retried(tmp_path, monkeypatch):
     def fake_get(url):
         calls.append(url)
         return b"<html>no json-ld here</html>"  # scrapes clean, yields no author
-    monkeypatch.setattr("tui_taste.fetch._get", fake_get)
+    monkeypatch.setattr("tui_taste.fetch.http_get", fake_get)
     assert enrich(tmp_path) == 0
     assert meta_for(str(tmp_path / "dead.png")).get("enrich_failed") is True
     enrich(tmp_path)  # second launch must not re-scrape it

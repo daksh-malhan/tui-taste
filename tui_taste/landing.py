@@ -29,7 +29,6 @@ bands and command buttons, straight from the reference imagery.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import random
@@ -51,7 +50,7 @@ from textual.widgets import Input, Static
 
 from .collage import Collage, add_collage, remove_collage
 from .config import SUPPORTED_EXTS
-from .fetch import import_search
+from .fetch import import_search, is_remote, load_links
 
 # --- palette: mono paper-ivory phosphor on pure black (the DEC-VT paper-white
 # CRT look). One hue; hierarchy is brightness only. PRIME is the command/accent
@@ -130,7 +129,8 @@ HELP_KEYS = f"""\
   [{PRIME}]open <name>[/]   dock a collective (orbital body)
   [{PRIME}]new <name>[/]    commission a new one
   [{PRIME}]del <name>[/]    decommission (keeps images)
-  [{PRIME}]arch <q> \\[n][/] survey archive.org into a new collective (n=20)
+  [{PRIME}]arch <q>[/]      survey archive.org into a new collective
+  [{PRIME}]arch <q> -n N[/] …with N results (default 20, max 100)
   [{PRIME}]ls[/]            list orbital bodies
   [{PRIME}]rand[/]          jump to a random one
   [{PRIME}]help[/] / [{PRIME}]?[/]      this screen
@@ -139,15 +139,24 @@ HELP_KEYS = f"""\
 [{DIM}]tab[/] autocompletes a name · [{DIM}]↵[/] executes · [{DIM}]esc[/] clears
 
 [{PRIME}]inside a collective[/]
-  [{PRIME}]r[/] rescan · [{PRIME}]w[/] add cosmos link · click image → card · [{PRIME}]q[/] undock"""
+  [{PRIME}]r[/] rescan · [{PRIME}]w[/] add link (cosmos / archive.org) · click image → card · [{PRIME}]q[/] undock"""
 
 
 def _count_images(folder: str) -> int:
+    """Objects in a collective: local image files plus remote registry entries.
+    An archive.org collective has no files at all, so counting the folder alone
+    would report every survey as empty."""
     try:
-        return sum(1 for f in os.listdir(folder)
-                   if os.path.splitext(f)[1].lower() in SUPPORTED_EXTS)
+        n = sum(1 for f in os.listdir(folder)
+                if os.path.splitext(f)[1].lower() in SUPPORTED_EXTS)
     except OSError:
         return 0
+    return n + _count_remote(folder)
+
+
+def _count_remote(folder: str) -> int:
+    """Remote registry entries — items with no file in the folder (see fetch)."""
+    return sum(1 for e in load_links(folder).values() if is_remote(e))
 
 
 def _fleet_stats(collages: list[Collage]) -> dict:
@@ -178,13 +187,8 @@ def _fleet_stats(collages: list[Collage]) -> dict:
             files.append((st.st_mtime, st.st_size, col.name, stem))
             total += st.st_size
         sizes[col.name] = total
-        try:
-            with open(os.path.join(col.folder, "links.json"), encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                meta.update({k: v for k, v in data.items() if isinstance(v, dict)})
-        except (OSError, ValueError):
-            pass
+        meta.update({k: v for k, v in load_links(col.folder).items()
+                     if isinstance(v, dict)})
     files.sort(reverse=True)
 
     monthly, weekly, recent30 = [0] * 12, [0] * 16, 0
@@ -664,6 +668,9 @@ class LandingScreen(Screen):
         self._phase = 0.0  # orbital time (radians) — advanced by the deck timer
         self._pitch = 0.0  # camera tilt; 0 = top-down plot
         self._yaw = 0.0    # camera spin around the galaxy axis
+        # `arch` survey tokens: a survey is a long chain of blocking urlopen
+        # calls, so it must be abandonable (superseded, or app shutting down).
+        self._arch_gen = 0
 
     # --- layout -----------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -983,17 +990,22 @@ class LandingScreen(Screen):
 
     # --- ARCH: survey archive.org into a brand-new collective -------------------
     def _arch(self, arg: str) -> None:
-        """`arch QUERY [N]` — make a collective named for the query, then import
+        """`arch QUERY [-n N]` — make a collective named for the query, then import
         N archive.org hits into its links.json on a worker. The deck stays up:
-        the import is network-bound, so it reports back instead of blocking."""
+        the import is network-bound, so it reports back instead of blocking.
+
+        The count needs the explicit `-n` marker: numeric queries are the norm on
+        archive.org (`arch apollo 11`, `arch sputnik 1`), so a bare trailing digit
+        is part of the query, not a row count."""
         app = self.app
         if app.read_only:
             app.notify("read-only mode — no surveys", severity="warning")
             return
         parts = arg.split()
         rows = ARCH_ROWS
-        if len(parts) > 1 and parts[-1].isdigit():
+        if len(parts) > 2 and parts[-2] == "-n" and parts[-1].isdigit():
             rows = max(1, min(int(parts.pop()), ARCH_MAX_ROWS))
+            parts.pop()  # the -n marker
         query = " ".join(parts)
         # the query doubles as a folder name, so strip it to the _make_collage
         # charset first; the unsanitized query is what actually gets searched.
@@ -1006,25 +1018,43 @@ class LandingScreen(Screen):
             return
         app.notify(f"surveying archive.org for {name!r}…")
         self._refresh()
-        self._import(name, query, rows, folder)  # folder captured on the app thread
+        self._arch_gen += 1  # supersede any survey already running
+        # the shutdown flag is grabbed here, on the app thread — a worker must not
+        # go through the `self.app` property to reach it
+        self._import(name, query, rows, folder, self._arch_gen, app.shutting_down)
+
+    def _survey_cancelled(self, gen: int, stop) -> bool:
+        """Polled by the import worker between items. A superseded survey or a
+        closing app must not hold the process open — the worker is otherwise a
+        long chain of blocking urlopen calls that Textual waits on at shutdown."""
+        return gen != self._arch_gen or stop.is_set()
 
     @work(thread=True, group="arch")
-    def _import(self, name: str, query: str, rows: int, folder: str) -> None:
+    def _import(self, name: str, query: str, rows: int, folder: str, gen: int,
+                stop) -> None:
         """Worker: network + links.json writes only, no app state touched."""
         try:
-            added = import_search(query, rows, folder)
+            added = import_search(query, rows, folder,
+                                  should_stop=lambda: self._survey_cancelled(gen, stop))
         except Exception as e:  # a dead network never takes the deck down
             self.app.call_from_thread(self.app.notify, f"survey failed: {e}",
                                       severity="error")
             return
-        self.app.call_from_thread(self._import_done, name, added)
+        self.app.call_from_thread(self._import_done, name, added, gen)
 
-    def _import_done(self, name: str, added: int) -> None:
+    def _import_done(self, name: str, added: int, gen: int) -> None:
         app = self.app
-        if not any(c.name == name for c in app.collages):
-            return  # stale: decommissioned mid-survey — its links.json is orphaned
-        app.notify(f"{name}: {added} item{'' if added == 1 else 's'} acquired"
-                   f" — type `open {name}`")
+        if gen != self._arch_gen or not any(c.name == name for c in app.collages):
+            return  # stale: superseded, or decommissioned mid-survey
+        if added == 0:
+            # an empty collective is litter — undo the folder-then-manifest order
+            remove_collage(self.manifest_path, name)
+            app.unregister_collage(name)
+            app.notify(f"{name}: nothing usable found — collective discarded",
+                       severity="warning")
+        else:
+            app.notify(f"{name}: {added} item{'' if added == 1 else 's'} acquired"
+                       f" — type `open {name}`")
         if self.is_mounted:
             self._refresh()
 

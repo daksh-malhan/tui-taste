@@ -120,7 +120,7 @@ async def test_w_accepts_an_archive_url(tmp_path, monkeypatch):
     payload = {"metadata": {"identifier": "an-item", "mediatype": "movies",
                             "title": "Reel", "creator": "Studio"},
                "files": [{"name": "reel.mp4", "format": "h.264", "size": "1"}]}
-    monkeypatch.setattr(F, "_get", lambda url, timeout=None: json.dumps(payload).encode())
+    monkeypatch.setattr(F, "http_get", lambda url, timeout=None: json.dumps(payload).encode())
     app = TuiTasteApp(folder=str(tmp_path))
     async with app.run_test(size=(80, 20)) as pilot:
         await pilot.press("w")

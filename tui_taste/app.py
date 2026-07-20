@@ -23,14 +23,15 @@ from textual.app import App, ComposeResult
 from textual.widget import Widget
 from textual.widgets import Input
 
+from . import cache
 from .box import TEXT, StyleWave, box_rect, box_width, build_style_pool
 from .card import ImageCard
 from .collage import Collage
 from .config import FILTER_DIM, MAX_RENDERED_FILES, STYLE_STAGGER, SUPPORTED_EXTS
 from .convert import HALF, convert
 from .export import write_export
-from .fetch import enrich, ingest, meta_for
-from .filter import color_name, dominant_rgb, matches
+from .fetch import enrich, ingest, is_remote, load_links, meta_for
+from .filter import color_name, dominant_rgb, matches, search_text
 from .layout import LAYOUT_MODES, Layout
 from .models import Blob, FileId, Rect
 from .stats import StatsScreen, aggregate
@@ -46,20 +47,37 @@ REVEAL_ROWS_PER_STEP = 1   # rows revealed per tick
 TIP_STYLE = Style(color=Color.from_rgb(20, 20, 20),  # dark ink on a pale chip —
                   bgcolor=Color.from_rgb(230, 230, 230), bold=True)  # reads over any blob
 
+BADGE_GLYPH = "▶"  # play marker on a video blob's top-right cell
+BADGE_STYLE = Style(color=Color.from_rgb(255, 255, 255),
+                    bgcolor=Color.from_rgb(0, 0, 0), bold=True)  # reads over any poster
+
+
+def blob_meta(blob: "Blob") -> dict:
+    """A blob's registry entry. Remote items carry theirs (their raster lives in
+    the cache dir, far from any links.json); local files read the sidecar."""
+    if blob.meta is not None:
+        return blob.meta
+    return meta_for(blob.fid.realpath) if blob.fid else {}
+
 
 def hover_tip(blob: "Blob | None") -> str | None:
     """The floating hover label for a blob: ``author — title`` from scraped meta,
     whichever of the two exists, else the bare filename. ``None`` when the blob is
-    absent or not yet placed/rendered (nothing to point at)."""
+    absent or not yet placed/rendered (nothing to point at).
+
+    Video gets a ``· video`` suffix so the media type reads at a glance.
+    ponytail: image is the unmarked default — tagging every still would be noise
+    on the common case; upgrade to an explicit marker if more kinds ever land.
+    """
     if blob is None or blob.rect is None or blob.renderable is None or blob.fid is None:
         return None
-    meta = meta_for(blob.fid.realpath)
+    meta = blob_meta(blob)
     parts = [p for p in ((meta.get("author") or "").strip(),
                          (meta.get("title") or "").strip()) if p]
-    if parts:
-        return " — ".join(parts)
     # ponytail: no scraped meta => bare filename stem, the cheapest useful label
-    return os.path.splitext(os.path.basename(blob.fid.realpath))[0]
+    label = " — ".join(parts) if parts else \
+        os.path.splitext(os.path.basename(blob.fid.realpath))[0]
+    return f"{label} · video" if blob.kind == "video" else label
 
 
 def _dim_rgb(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -161,8 +179,10 @@ class Canvas(Widget):
             blank = (" ", Style())  # masks blobs only — box/arrows paint on top, always shown
             for ry in range(self.reveal_rows, h):
                 grid[ry] = [blank] * w
-        if w and h:  # box last — always on top, repainted each frame for the wave
-            self._paint_box(grid, w, h)
+        if w and h:
+            self._paint_badges(grid, w, h)  # per-frame like the box: never baked
+            # into the cached blob layer, so it survives the dim/filter rebuild
+            self._paint_box(grid, w, h)  # box last — on top, repainted for the wave
             if self.arrow_visible:  # blink: hidden on the off phase
                 for ax, ay, glyph, st in self.arrows:  # pointers, on top of all
                     if 0 <= ax < w and 0 <= ay < h:
@@ -170,6 +190,19 @@ class Canvas(Widget):
             if self.tip is not None:  # hover tag: top-most, on the per-frame copy only
                 self._paint_tip(grid, w, h)
         return grid
+
+    def _paint_badges(self, grid: list[list[Cell]], w: int, h: int) -> None:
+        """A play marker on each video blob's top-right cell, so a still poster
+        still reads as a video. Painted on the per-frame copy (it must outlive
+        the search-dim rebuild and follow every layout mode), but masked by the
+        retro reveal so a badge never arrives before its blob."""
+        for blob in self.blobs:
+            if blob.kind != "video" or blob.rect is None or blob.renderable is None:
+                continue
+            x, y = blob.rect.x + blob.rect.w - 1, blob.rect.y
+            if 0 <= x < w and 0 <= y < h and not (
+                    self.reveal_rows is not None and y >= self.reveal_rows):
+                grid[y][x] = (BADGE_GLYPH, BADGE_STYLE)
 
     def _paint_tip(self, grid: list[list[Cell]], w: int, h: int) -> None:
         """One-line hover label near the cursor, clamped on-screen and truncated
@@ -308,6 +341,16 @@ class TuiTasteApp(App):
         self._reveal_timer = None  # retro top-down reveal interval (reload)
         self._reveal_gen = 0  # token: stale tick from a prior reveal must not mutate
         self._color_names: dict[int, str] = {}  # id(blob) -> dominant color name (search)
+        self._remote_meta: dict[str, dict] = {}  # cached raster realpath -> links.json entry
+        self._remote_failed: set[str] = set()  # raster urls that failed; don't retry forever
+        self._remote_inflight: set[str] = set()  # urls a worker is already fetching
+        # Set at teardown. Long blocking workers (the archive.org survey) poll it
+        # between network calls: `timer.stop()`-style cancellation doesn't exist
+        # for a thread already inside urlopen, so it has to check out itself.
+        self.shutting_down = threading.Event()
+
+    def on_unmount(self) -> None:
+        self.shutting_down.set()  # release any blocking worker (see the flag's note)
 
     def compose(self) -> ComposeResult:
         yield self.canvas
@@ -373,17 +416,57 @@ class TuiTasteApp(App):
         if self._wave_timer is not None:
             self._wave_timer.resume()
 
+    # --- remote items: links.json entries resolved through the raster cache -----
+    def _scan_remote(self) -> list[FileId]:
+        """FileIds for remote items whose raster is already cached.
+
+        A miss dispatches a fetch worker and is simply absent this frame — the
+        app thread never touches the network. Entries that aren't remote (see
+        fetch.is_remote) are metadata for a file already in the folder.
+        """
+        self._remote_meta = {}
+        fids, misses = [], []
+        for entry in load_links(self.folder).values():
+            if not is_remote(entry):
+                continue
+            raster = entry.get("poster")
+            if not raster:
+                if entry.get("kind") == "video":
+                    # the raster must be a still; feeding an mp4 to the image
+                    # decoder only poisons the url. Ingestion always records a
+                    # poster (fetch.archive_meta), so this is a malformed entry.
+                    # ponytail: could decode a mid frame instead — needs ffmpeg on
+                    # the scan path, which no other item type pays for today.
+                    log.warning("video entry has no poster, skipping: %s", entry["src"])
+                    continue
+                raster = entry["src"]
+            path = cache.cached(raster)
+            if path is None:
+                if raster not in self._remote_failed and raster not in self._remote_inflight:
+                    misses.append(raster)
+                continue
+            fid = FileId.of(str(path))
+            if fid is not None:
+                self._remote_meta[fid.realpath] = entry
+                fids.append(fid)
+        if misses:
+            urls = tuple(sorted(set(misses)))
+            self._remote_inflight.update(urls)  # a second scan must not refetch these
+            self._cache_remote(urls, self.folder, self._gen)
+        return fids
+
     def _scan(self) -> list[FileId]:
         try:
             names = os.listdir(self.folder)
         except OSError:
-            return []
+            names = []
         fids = []
         for name in names:
             if os.path.splitext(name)[1].lower() in SUPPORTED_EXTS:
                 fid = FileId.of(os.path.join(self.folder, name))
                 if fid is not None:
                     fids.append(fid)
+        fids.extend(self._scan_remote())
         fids.sort(key=lambda f: f.realpath)  # reproducible truncation + placement
         if len(fids) > MAX_RENDERED_FILES:
             log.warning("truncated %d files beyond MAX_RENDERED_FILES=%d",
@@ -391,16 +474,47 @@ class TuiTasteApp(App):
             fids = fids[:MAX_RENDERED_FILES]
         return fids
 
+    @work(thread=True)
+    def _cache_remote(self, urls: tuple[str, ...], folder: str, gen: int) -> None:
+        """Download missing remote rasters. Workers only read the network and
+        write the cache dir; every bit of app state is touched back on the app
+        thread. `urls`/`folder` are an immutable snapshot taken pre-dispatch."""
+        got = tuple(u for u in urls if cache.fetch_and_store(u) is not None)
+        self.call_from_thread(self._remote_cached, urls, got, folder, gen)
+
+    def _remote_cached(self, urls: tuple[str, ...], got: tuple[str, ...],
+                       folder: str, gen: int) -> None:
+        # Remember the dead ones so a refresh doesn't retry them every reload.
+        self._remote_inflight.difference_update(urls)
+        self._remote_failed.update(set(urls) - set(got))
+        if gen != self._gen or folder != self.folder or self.start_on_landing:
+            return  # stale scene / switched collage / back on the deck
+        if got:
+            self.action_refresh()  # newly cached rasters join the scene
+
     def _build_scene(self, w: int, h: int) -> None:
         """Build a fresh layout + convert all blobs (the launch / `r`-reload path)."""
+        # bump first: _scan_remote dispatches workers tagged with the generation
+        # they feed, so the tag has to be read, never predicted.
+        self._gen += 1
         self.layout = Layout(w, h, self.rng, box=box_rect(w, h, box_width(self.canvas.text)))
         self.layout.populate(self._scan())
+        self._attach_remote_meta()
         if self._mode_idx:  # keep the chosen arrangement across reloads (populate is scatter)
             self.layout.arrange(LAYOUT_MODES[self._mode_idx])
         self._color_names.clear()  # fresh blobs => stale id()-keyed color names are gone
         self.canvas.set_blobs(self.layout.blobs)
-        self._gen += 1
         self._convert_blobs(self.canvas.blobs, self._gen)
+
+    def _attach_remote_meta(self) -> None:
+        """Hang each remote item's registry entry on its blob. Layout reads meta
+        from the file's folder, which for a cached raster holds no links.json."""
+        for blob in self.layout.blobs:
+            entry = self._remote_meta.get(blob.fid.realpath) if blob.fid else None
+            if entry is not None:
+                blob.meta = entry
+                blob.link = entry.get("url", "")
+                blob.meta_text = search_text(entry)
 
     def _ensure_scene(self, w: int, h: int) -> None:
         """Build + convert the launch scene exactly once (when canvas size is known)."""
@@ -657,14 +771,16 @@ class TuiTasteApp(App):
     # --- stats (`t`): aggregate this collage's scraped metadata into an overlay --
     def action_stats(self) -> None:
         """Count authors / tags / dominant colors over the current blobs and show
-        the overlay. Reads run on the app thread: `meta_for` is a small cached
-        sidecar read and the colors come from the already-rendered blobs."""
+        the overlay. Reads run on the app thread: `blob_meta` is an attached dict
+        or a small cached sidecar read, and the colors come from rendered blobs."""
         if self.layout is None or self.start_on_landing:
             return  # no scene yet, or the landing deck is up: nothing to count
         metas, colors = [], []
         for blob in self.canvas.blobs:
             if blob.fid is not None:
-                metas.append(meta_for(blob.fid.realpath))
+                # blob_meta, not meta_for: a remote item's raster lives in the
+                # cache dir with no links.json beside it
+                metas.append(blob_meta(blob))
             if blob.renderable is not None:
                 colors.append(self._color_name(blob))
         self.push_screen(StatsScreen(aggregate(metas, colors)))

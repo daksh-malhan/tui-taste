@@ -1,4 +1,4 @@
-"""`arch QUERY [N]` on the landing deck: makes a collage named for the query and
+"""`arch QUERY [-n N]` on the landing deck: makes a collage named for the query and
 imports archive.org hits into its links.json. Network is monkeypatched away."""
 
 import json
@@ -18,7 +18,7 @@ def no_net(monkeypatch):
     """import_search stub: records its args, writes one fake entry."""
     calls = []
 
-    def _fake(query, rows, folder):
+    def _fake(query, rows, folder, should_stop=None):
         calls.append((query, rows, str(folder)))
         folder = pathlib.Path(folder)
         folder.mkdir(parents=True, exist_ok=True)
@@ -64,14 +64,40 @@ async def test_arch_creates_collage_and_imports(tmp_path, no_net):
 
 
 @pytest.mark.asyncio
-async def test_arch_trailing_count_is_rows(tmp_path, no_net):
+async def test_arch_explicit_n_sets_rows(tmp_path, no_net):
     app = _app(tmp_path)
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
-        await _drive(app, "arch moon 5", pilot)
+        await _drive(app, "arch moon -n 5", pilot)
         assert no_net[0][0] == "moon"
         assert no_net[0][1] == 5
         assert any(c.name == "moon" for c in app.collages)
+
+
+@pytest.mark.asyncio
+async def test_arch_trailing_digit_stays_in_the_query(tmp_path, no_net):
+    """`apollo 11` is a query, not 'apollo' with 11 rows — numeric tails are the
+    norm on archive.org, so the count needs the explicit -n marker."""
+    app = _app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await _drive(app, "arch apollo 11", pilot)
+        assert no_net[0][0] == "apollo 11"
+        assert no_net[0][1] == 20  # default rows
+        assert any(c.name == "apollo 11" for c in app.collages)
+
+
+@pytest.mark.asyncio
+async def test_arch_empty_survey_discards_the_collective(tmp_path, monkeypatch):
+    """A survey that finds nothing must not leave an empty body in the registry."""
+    import tui_taste.landing as L
+    monkeypatch.setattr(L, "import_search", lambda q, n, f, should_stop=None: 0)
+    app = _app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await _drive(app, "arch nothingatall", pilot)
+        assert app.collages == []
+        assert load_collages(str(tmp_path / "collages.json")) == []
 
 
 @pytest.mark.asyncio
@@ -102,6 +128,8 @@ async def test_arch_sanitizes_query_into_a_folder_name(tmp_path, no_net):
         await pilot.pause()
         await _drive(app, "arch nasa/apollo:11", pilot)
         assert any(c.name == "nasa apollo 11" for c in app.collages)
+        # the RAW query is what gets searched; only the folder name is sanitized
+        assert no_net[0][0] == "nasa/apollo:11"
         assert os.path.isdir(os.path.join(str(tmp_path), "collectives_data",
                                           "nasa apollo 11"))
 
@@ -136,7 +164,8 @@ async def test_arch_alias(tmp_path, no_net):
 async def test_arch_import_failure_keeps_the_collage(tmp_path, monkeypatch):
     import tui_taste.landing as L
     monkeypatch.setattr(L, "import_search",
-                        lambda q, n, f: (_ for _ in ()).throw(OSError("offline")))
+                        lambda q, n, f, should_stop=None:
+                        (_ for _ in ()).throw(OSError("offline")))
     app = _app(tmp_path)
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
