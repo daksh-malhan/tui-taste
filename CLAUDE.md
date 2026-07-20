@@ -51,6 +51,13 @@ painting into the cached layer.
   RGB) → `render_cache(fid, aw, ah)` (sized blob). **Color system is NOT a cache key** — cells
   hold raw 24-bit RGB, Rich downgrades at render time. `decoded_size` reads header only (no
   full decode on the app thread).
+- **cache.py** — URL-keyed raster cache under `~/.cache/tui-taste` (`XDG_CACHE_HOME` honored)
+  for **remote items**: nothing remote is ever written into the user's images folder. The
+  raster is stored ONCE at the blob cell cap (`2 * MAX_BLOB_CELLS` pixels, since a cell is two
+  vertical pixels), so every render downscales and never upscales. Write is temp + `os.replace`;
+  `cached()` does a header/trailer-only integrity check on the app thread and discards a
+  partial file so it self-heals into a refetch. `fetch_and_store` is worker-thread only.
+  Because the cache writes a real file, `FileId.of(cache_path)` keeps the whole pipeline intact.
 - **freelist.py** — MaxRects free-list. Free rects may overlap; invariants: no free rect hits
   an occupied rect, every empty cell is covered. `check()` is test-only.
 - **layout.py** — sizing (% of term width, triangular-biased small, aspect + dual clamp +
@@ -98,7 +105,14 @@ deck, so an unguarded action happily filters/exports a view the user isn't looki
 ### Fetch & cards
 `fetch.py` scrapes cosmos.so element pages: `og:image` → cdn uuid (filename), JSON-LD
 `ImageObject` + `og:description` → metadata stored in `links.json` (`{uuid: meta}`) beside the
-images. `_LINKS_LOCK` serializes the read-modify-write since the fetch worker and launch
+images. `links.json` is also the **remote item registry**: an entry carrying `src`
+(`{url, kind: "image"|"video", src, poster?, author?, title?, tags?, date?, source?}`) has no
+file in the folder — `App._scan` resolves it through `cache.py` (miss => worker fetch, the item
+appears a frame later) and hangs the entry on `Blob.meta`, since a cached raster has no
+links.json beside it. A `video` blob paints a play badge on its top-right cell (per-frame in
+`Canvas.grid()`, never in the cached layer), reads `· video` on hover, and animates decoded
+frames inside its card (`card.video_frames`, bounded + generation-token stop).
+`_LINKS_LOCK` serializes the read-modify-write since the fetch worker and launch
 `enrich` worker both write it. Dedup is by uuid; downloads native-res lossless PNG. A blob's
 `link` (set from `links.json`) makes it clickable → `card.py` `ImageCard` modal (full ASCII
 image + scraped details, themed to the image's dominant color).
