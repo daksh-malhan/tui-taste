@@ -29,7 +29,7 @@ from .collage import Collage
 from .config import FILTER_DIM, MAX_RENDERED_FILES, STYLE_STAGGER, SUPPORTED_EXTS
 from .convert import HALF, convert
 from .export import write_export
-from .fetch import enrich, fetch, meta_for
+from .fetch import enrich, ingest, meta_for
 from .filter import color_name, dominant_rgb, matches
 from .layout import LAYOUT_MODES, Layout
 from .models import Blob, FileId, Rect
@@ -723,24 +723,31 @@ class TuiTasteApp(App):
     @work(thread=True)
     def _fetch_link(self, urls: list[str], folder: str) -> None:
         dest, new_paths, existed, fails = Path(folder), [], 0, 0  # captured folder
+        remote = 0
         for url in urls:
             try:
-                path, new = fetch(url, dest=dest)
-                if new:
-                    new_paths.append(os.path.realpath(str(path)))
-                else:
+                path, new = ingest(url, dest=dest)
+                if not new:
                     existed += 1
+                elif path is None:
+                    remote += 1  # archive.org: a links.json entry, no local file,
+                                 # so there's nothing to point an arrow at
+                else:
+                    new_paths.append(os.path.realpath(str(path)))
             except Exception as e:  # per-link: one bad link never sinks the batch
                 fails += 1
                 self.call_from_thread(self.notify, f"fetch failed: {e}",
                                       severity="error")
-        self.call_from_thread(self._after_fetch, new_paths, existed, fails, folder)
+        self.call_from_thread(self._after_fetch, new_paths, existed, fails, folder,
+                              remote)
 
     def _after_fetch(self, new_paths: list[str], existed: int, fails: int,
-                     folder: str) -> None:
+                     folder: str, remote: int = 0) -> None:
         parts = []
         if new_paths:
             parts.append(f"added {len(new_paths)}")
+        if remote:
+            parts.append(f"{remote} remote")
         if existed:
             parts.append(f"{existed} already exists")
         if fails:

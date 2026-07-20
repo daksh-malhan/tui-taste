@@ -39,7 +39,7 @@ def _fake_fetch_factory(calls):
 @pytest.mark.asyncio
 async def test_submit_fetches_and_refreshes(tmp_path, monkeypatch):
     calls = []
-    monkeypatch.setattr(appmod, "fetch", _fake_fetch_factory(calls))
+    monkeypatch.setattr(appmod, "ingest", _fake_fetch_factory(calls))
     app = TuiTasteApp(folder=str(tmp_path), seed=0)  # deterministic placement (no MIN_CELL skip)
     async with app.run_test(size=(60, 16)) as pilot:
         await pilot.press("w")
@@ -55,7 +55,7 @@ async def test_submit_fetches_and_refreshes(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_multi_link_comma_and_dedup(tmp_path, monkeypatch):
     calls = []
-    monkeypatch.setattr(appmod, "fetch", _fake_fetch_factory(calls))
+    monkeypatch.setattr(appmod, "ingest", _fake_fetch_factory(calls))
     app = TuiTasteApp(folder=str(tmp_path))
     async with app.run_test(size=(80, 20)) as pilot:
         await pilot.press("w")
@@ -73,7 +73,7 @@ async def test_multi_link_comma_and_dedup(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_dedup_existing_file_reports(tmp_path, monkeypatch):
     calls = []
-    monkeypatch.setattr(appmod, "fetch", _fake_fetch_factory(calls))
+    monkeypatch.setattr(appmod, "ingest", _fake_fetch_factory(calls))
     app = TuiTasteApp(folder=str(tmp_path))
     async with app.run_test(size=(80, 20)) as pilot:
         for _ in range(2):  # submit same link twice across two opens
@@ -90,7 +90,7 @@ async def test_dedup_existing_file_reports(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_upload_arrow_then_cleared_by_refresh(tmp_path, monkeypatch):
     calls = []
-    monkeypatch.setattr(appmod, "fetch", _fake_fetch_factory(calls))
+    monkeypatch.setattr(appmod, "ingest", _fake_fetch_factory(calls))
     app = TuiTasteApp(folder=str(tmp_path), seed=0)
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.press("w")
@@ -108,3 +108,28 @@ async def test_upload_arrow_then_cleared_by_refresh(tmp_path, monkeypatch):
         await pilot.press("r")  # manual refresh clears it
         await pilot.pause()
         assert app.canvas.arrows == []
+
+
+@pytest.mark.asyncio
+async def test_w_accepts_an_archive_url(tmp_path, monkeypatch):
+    """An archive.org link is registered in links.json and lands NO file in the
+    images folder (the raster lives in the render cache, not the collage)."""
+    import json
+
+    from tui_taste import fetch as F
+    payload = {"metadata": {"identifier": "an-item", "mediatype": "movies",
+                            "title": "Reel", "creator": "Studio"},
+               "files": [{"name": "reel.mp4", "format": "h.264", "size": "1"}]}
+    monkeypatch.setattr(F, "_get", lambda url, timeout=None: json.dumps(payload).encode())
+    app = TuiTasteApp(folder=str(tmp_path))
+    async with app.run_test(size=(80, 20)) as pilot:
+        await pilot.press("w")
+        await pilot.pause()
+        app.query_one("#link").value = "https://archive.org/details/an-item"
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert not list(tmp_path.glob("*.png"))
+        entry = json.loads((tmp_path / "links.json").read_text())["an-item"]
+        assert entry["kind"] == "video"
+        assert entry["src"].endswith("/reel.mp4")

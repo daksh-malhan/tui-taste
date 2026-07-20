@@ -86,7 +86,10 @@ manifest dir; load is all-or-nothing, write is atomic temp+`os.replace`). Plain 
 `landing.py` — a `BootScreen` systems-check (skipped on any key / under reduced motion /
 headless) hands off to `LandingScreen`, a command-driven flight deck (NAV REGISTRY of
 collages, live DEEP FIELD orbital plot with clickable planets, SYSTEMS telemetry, COMMAND
-prompt). Commands `open`/`new`/`del`/`ls`/`rand`/`help`/`quit` (each with short aliases);
+prompt). Commands `open`/`new`/`del`/`arch`/`ls`/`rand`/`help`/`quit` (each with short
+aliases); `arch QUERY [N]` (alias `a`, N default 20) makes a collage named for the
+sanitized query via the same `_make_collage` order `new` uses, then imports archive.org
+hits into its links.json on a thread worker and stays on the deck;
 `new` creates folder-then-manifest-entry, `open`/planet-click switch scene via
 `App.show_collage`. `-p NAME` bypasses landing and fails loud if the name is absent. The
 `start_on_landing` flag gates folder-dependent work (resize/refresh/add-link no-op while the
@@ -99,7 +102,12 @@ deck, so an unguarded action happily filters/exports a view the user isn't looki
 `fetch.py` scrapes cosmos.so element pages: `og:image` → cdn uuid (filename), JSON-LD
 `ImageObject` + `og:description` → metadata stored in `links.json` (`{uuid: meta}`) beside the
 images. `_LINKS_LOCK` serializes the read-modify-write since the fetch worker and launch
-`enrich` worker both write it. Dedup is by uuid; downloads native-res lossless PNG. A blob's
+`enrich` worker both write it. Dedup is by uuid; downloads native-res lossless PNG.
+`ingest(url, dest)` is the entry point `w` uses: an archive.org item URL records a
+links.json entry only (`{url, kind, src, poster, author, title, tags, date, source}`,
+keyed by identifier, `kind` = image|video from mediatype/files) and returns
+`(None, was_new)` — nothing lands in the images folder; anything else falls through to
+the cosmos `fetch`. `archive_search`/`import_search` back the landing `arch` command. A blob's
 `link` (set from `links.json`) makes it clickable → `card.py` `ImageCard` modal (full ASCII
 image + scraped details, themed to the image's dominant color).
 

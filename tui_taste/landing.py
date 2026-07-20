@@ -42,7 +42,7 @@ from datetime import date
 from rich.markup import escape
 from rich.style import Style
 from rich.text import Text
-from textual import events
+from textual import events, work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -51,6 +51,7 @@ from textual.widgets import Input, Static
 
 from .collage import Collage, add_collage, remove_collage
 from .config import SUPPORTED_EXTS
+from .fetch import import_search
 
 # --- palette: mono paper-ivory phosphor on pure black (the DEC-VT paper-white
 # CRT look). One hue; hierarchy is brightness only. PRIME is the command/accent
@@ -81,7 +82,8 @@ def _chips(*labels: str) -> tuple[str, int]:
     return markup, width
 
 
-FOOTER_FULL, FOOTER_FULL_W = _chips("OPEN", "NEW", "DEL", "LS", "RAND", "HELP", "QUIT")
+FOOTER_FULL, FOOTER_FULL_W = _chips("OPEN", "NEW", "DEL", "ARCH", "LS", "RAND",
+                                    "HELP", "QUIT")
 FOOTER_SHORT, _ = _chips("OPEN", "NEW", "LS", "?", "QUIT")
 
 # responsive breakpoints (see LandingScreen._fit)
@@ -102,6 +104,8 @@ ORBIT_STEP = 0.015     # radians of phase per tick (outer ring ≈ 52 s / orbit)
 SPIN_YAW = 0.12        # camera radians per a/d keypress (spin the plane)
 SPIN_PITCH = 0.12      # camera radians per w/s keypress (tilt toward edge-on)
 FLY_HINT = "w/s tilt · a/d spin · q back"
+ARCH_ROWS = 20         # default `arch` survey size
+ARCH_MAX_ROWS = 100    # cap: one command should never queue a thousand fetches
 # collision probe order for moving planets: same row first, sliding sideways,
 # then adjacent rows — deterministic, so motion stays continuous frame to frame
 _PROBES = [(dr, dc) for dr in (0, 1, -1, 2, -2)
@@ -126,6 +130,7 @@ HELP_KEYS = f"""\
   [{PRIME}]open <name>[/]   dock a collective (orbital body)
   [{PRIME}]new <name>[/]    commission a new one
   [{PRIME}]del <name>[/]    decommission (keeps images)
+  [{PRIME}]arch <q> \\[n][/] survey archive.org into a new collective (n=20)
   [{PRIME}]ls[/]            list orbital bodies
   [{PRIME}]rand[/]          jump to a random one
   [{PRIME}]help[/] / [{PRIME}]?[/]      this screen
@@ -903,6 +908,8 @@ class LandingScreen(Screen):
             self._create(arg)
         elif cmd in ("del", "rm"):
             self._delete(arg)
+        elif cmd in ("arch", "a"):
+            self._arch(arg)
         elif cmd == "ls":
             self._refresh()  # nav registry is always shown; just re-render
         elif cmd == "rand":
@@ -932,37 +939,94 @@ class LandingScreen(Screen):
             self.app.notify(f"no orbital body named {name!r}", severity="error")
 
     # --- NEW: fixed order — validate, folder, manifest, register, show ----------
-    def _create(self, name: str) -> None:
+    def _make_collage(self, name: str) -> str | None:
+        """Validate then create in fixed order — folder, manifest entry, in-app
+        registration. Returns the absolute folder, or None after notifying why
+        not. Shared by `new` and `arch` so both keep the same ordering."""
         app = self.app
-        if app.read_only:
-            app.notify("read-only mode — no new collectives", severity="warning")
-            return
         if not name or any(c.name == name for c in app.collages):
             app.notify("blank or duplicate name", severity="error")
-            return
+            return None
         # path-traversal guard: name becomes a folder under collectives_data/, so it
         # must be a plain identifier — no separators, no dot-segments, no drive junk.
         if not re.fullmatch(r"[\w -]+", name) or name in (".", ".."):
             app.notify("name must be letters, numbers, spaces, - or _",
                        severity="error")
-            return
+            return None
         base = os.path.dirname(self.manifest_path)
         rel = os.path.join("collectives_data", name)
         try:  # folder BEFORE manifest: a manifest entry never points at a failed dir
             os.makedirs(os.path.join(base, rel), exist_ok=True)
         except OSError as e:
             app.notify(f"could not create folder: {e}", severity="error")
-            return
+            return None
         res = add_collage(self.manifest_path, name, rel)
         if res == "malformed":
             app.notify("manifest is malformed — fix or remove it", severity="error")
-            return
+            return None
         if res is False:
             app.notify("duplicate name", severity="error")
+            return None
+        folder = os.path.join(base, rel)
+        app.register_collage(Collage(name, folder))
+        return folder
+
+    def _create(self, name: str) -> None:
+        app = self.app
+        if app.read_only:
+            app.notify("read-only mode — no new collectives", severity="warning")
             return
-        app.register_collage(Collage(name, os.path.join(base, rel)))
+        if self._make_collage(name) is None:
+            return
         if app.show_collage(name):
             app.pop_screen()
+
+    # --- ARCH: survey archive.org into a brand-new collective -------------------
+    def _arch(self, arg: str) -> None:
+        """`arch QUERY [N]` — make a collective named for the query, then import
+        N archive.org hits into its links.json on a worker. The deck stays up:
+        the import is network-bound, so it reports back instead of blocking."""
+        app = self.app
+        if app.read_only:
+            app.notify("read-only mode — no surveys", severity="warning")
+            return
+        parts = arg.split()
+        rows = ARCH_ROWS
+        if len(parts) > 1 and parts[-1].isdigit():
+            rows = max(1, min(int(parts.pop()), ARCH_MAX_ROWS))
+        query = " ".join(parts)
+        # the query doubles as a folder name, so strip it to the _make_collage
+        # charset first; the unsanitized query is what actually gets searched.
+        name = re.sub(r"\s+", " ", re.sub(r"[^\w -]+", " ", query)).strip()
+        if not name:
+            app.notify("arch <query> [n] — query required", severity="error")
+            return
+        folder = self._make_collage(name)
+        if folder is None:
+            return
+        app.notify(f"surveying archive.org for {name!r}…")
+        self._refresh()
+        self._import(name, query, rows, folder)  # folder captured on the app thread
+
+    @work(thread=True, group="arch")
+    def _import(self, name: str, query: str, rows: int, folder: str) -> None:
+        """Worker: network + links.json writes only, no app state touched."""
+        try:
+            added = import_search(query, rows, folder)
+        except Exception as e:  # a dead network never takes the deck down
+            self.app.call_from_thread(self.app.notify, f"survey failed: {e}",
+                                      severity="error")
+            return
+        self.app.call_from_thread(self._import_done, name, added)
+
+    def _import_done(self, name: str, added: int) -> None:
+        app = self.app
+        if not any(c.name == name for c in app.collages):
+            return  # stale: decommissioned mid-survey — its links.json is orphaned
+        app.notify(f"{name}: {added} item{'' if added == 1 else 's'} acquired"
+                   f" — type `open {name}`")
+        if self.is_mounted:
+            self._refresh()
 
     # --- DELETE: manifest entry first, then forget it in-app. Folder + images
     # stay on disk (non-destructive — delete just unlists the collective).

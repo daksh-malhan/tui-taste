@@ -1,15 +1,20 @@
-"""Fetch a cosmos.so image into the images folder.
+"""Ingest a remote item: a cosmos.so image (downloaded) or an archive.org item
+(registry entry only — the raster is cached elsewhere, never in the images folder).
 
-Usage: python -m tui_taste.fetch <cosmos-url> [<cosmos-url> ...]
+Usage: python -m tui_taste.fetch <url> [<url> ...]
 """
 
 import html as _html
 import json
+import logging
 import pathlib
 import re
 import sys
 import threading
+import urllib.parse
 import urllib.request
+
+log = logging.getLogger("tui_taste")
 
 IMAGES_DIR = pathlib.Path(__file__).resolve().parent.parent / "images"
 _UA = {"User-Agent": "Mozilla/5.0"}
@@ -148,9 +153,9 @@ def _scrape(html: str, url: str) -> tuple[str | None, dict]:
     return _image_uuid(html), meta
 
 
-def _get(url: str) -> bytes:
+def _get(url: str, timeout: float = 30) -> bytes:
     req = urllib.request.Request(url, headers=_UA)
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
 
@@ -189,12 +194,160 @@ def fetch(url: str, dest: pathlib.Path = IMAGES_DIR) -> tuple[pathlib.Path, bool
     return out, True
 
 
+# --- archive.org ------------------------------------------------------------
+# Items are NOT downloaded into the images folder; ingest only records a
+# links.json entry ({identifier: meta}) and the renderer resolves `src` through
+# its own disposable cache. Dedup is by identifier, as cosmos dedups by uuid.
+_ARCHIVE_RE = re.compile(
+    r"^https?://(?:www\.)?archive\.org/(?:details|download|metadata|embed)/([^/?#]+)", re.I)
+_IMG_FORMATS = ("jpeg", "jpg", "png", "gif", "tiff", "bmp", "webp")
+_VID_EXTS = (".mp4", ".m4v", ".webm", ".ogv", ".mpeg", ".mpg", ".avi", ".mkv", ".mov")
+# preference order for the playable video derivative: IA's own h.264 mp4 first
+_VID_FORMATS = ("h.264 ia", "h.264", "mpeg4", "512kb mpeg4", "webm", "ogg video")
+
+
+def archive_id(url: str) -> str | None:
+    """The item identifier in an archive.org URL, or None if it isn't one."""
+    m = _ARCHIVE_RE.match(url.strip())
+    return urllib.parse.unquote(m.group(1)) if m else None
+
+
+def _joined(v) -> str:
+    """archive.org fields are str-or-list-of-str depending on the item."""
+    if isinstance(v, list):
+        return ", ".join(str(x) for x in v if x)
+    return str(v) if v else ""
+
+
+def _size(f: dict) -> int:
+    try:
+        return int(f.get("size") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pick_file(files: list[dict], kind: str) -> dict | None:
+    """The one file to render. Images: the largest real derivative (thumbnails
+    excluded — they're what `poster` is for). Video: the smallest playable
+    derivative in preference order, so decode stays cheap.
+    ponytail: no resolution/bitrate parsing — size is the only ranking signal."""
+    if kind == "video":
+        for want in _VID_FORMATS:
+            hit = [f for f in files if str(f.get("format", "")).lower() == want]
+            if hit:
+                return min(hit, key=_size)
+        hit = [f for f in files if str(f.get("name", "")).lower().endswith(_VID_EXTS)]
+        return min(hit, key=_size) if hit else None
+    hit = [f for f in files
+           if "thumb" not in str(f.get("format", "")).lower()
+           and (str(f.get("format", "")).lower() in _IMG_FORMATS
+                or str(f.get("name", "")).lower().endswith(tuple(f".{e}" for e in _IMG_FORMATS)))]
+    return max(hit, key=_size) if hit else None
+
+
+def _kind_of(mediatype: str, files: list[dict]) -> str:
+    if mediatype in ("movies", "video"):
+        return "video"
+    if mediatype == "image":
+        return "image"
+    # unknown mediatype (audio, texts, software...): only usable if it happens
+    # to carry a video or an image derivative — video wins.
+    return "video" if _pick_file(files, "video") else "image"
+
+
+def archive_meta(identifier: str) -> dict | None:
+    """links.json entry for an archive.org item, or None if it can't be used
+    (network error, malformed JSON, or no renderable file). Never raises —
+    a bad item is skipped-and-logged so a bulk import survives it."""
+    url = f"https://archive.org/metadata/{urllib.parse.quote(identifier)}"
+    try:
+        doc = json.loads(_get(url, timeout=20))
+    except Exception as e:
+        log.warning("archive metadata failed (%s): %s", identifier, e)
+        return None
+    md = doc.get("metadata") if isinstance(doc, dict) else None
+    if not isinstance(md, dict):
+        log.warning("archive item has no metadata block: %s", identifier)
+        return None
+    files = [f for f in (doc.get("files") or []) if isinstance(f, dict)]
+    kind = _kind_of(str(md.get("mediatype", "")).lower(), files)
+    picked = _pick_file(files, kind)
+    if picked is None:
+        log.warning("archive item has no usable %s file: %s", kind, identifier)
+        return None
+    ident = urllib.parse.quote(identifier)
+    return {
+        "url": f"https://archive.org/details/{ident}",
+        "kind": kind,
+        "src": f"https://archive.org/download/{ident}/"
+               f"{urllib.parse.quote(str(picked.get('name', '')))}",
+        "poster": f"https://archive.org/services/img/{ident}",
+        "author": _joined(md.get("creator")),
+        "title": _joined(md.get("title")),
+        "tags": _joined(md.get("subject")),
+        "date": _joined(md.get("date"))[:10],
+        "source": "archive.org",
+    }
+
+
+def _record_remote(folder: pathlib.Path, ident: str, meta: dict) -> bool:
+    """Add a remote entry to links.json; False if the identifier is already
+    registered (dedup). Shares the lock + atomic write with the cosmos path."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with _LINKS_LOCK:
+        links = _load_links(folder)
+        if ident in links:
+            return False
+        links[ident] = meta
+        _write_links(folder, links)
+        return True
+
+
+def archive_search(query: str, rows: int = 20) -> list[str]:
+    """Item identifiers for a bulk search. [] on any network/JSON problem."""
+    qs = urllib.parse.urlencode({"q": query, "output": "json",
+                                 "rows": max(1, int(rows)), "page": 1,
+                                 "fl[]": "identifier"})
+    try:
+        doc = json.loads(_get(f"https://archive.org/advancedsearch.php?{qs}", timeout=30))
+        docs = doc["response"]["docs"]
+    except Exception as e:
+        log.warning("archive search failed (%s): %s", query, e)
+        return []
+    return [d["identifier"] for d in docs
+            if isinstance(d, dict) and isinstance(d.get("identifier"), str)]
+
+
+def import_search(query: str, rows: int, folder) -> int:
+    """Search archive.org and register every usable hit in `folder`'s
+    links.json. Returns the count added. Blocking — call it from a worker."""
+    folder = pathlib.Path(folder)
+    added = 0
+    for ident in archive_search(query, rows):
+        meta = archive_meta(ident)
+        if meta and _record_remote(folder, ident, meta):
+            added += 1
+    return added
+
+
+def ingest(url: str, dest: pathlib.Path = IMAGES_DIR) -> tuple[pathlib.Path | None, bool]:
+    """Ingest one link. archive.org => (None, was_new): a registry entry only,
+    no file in the images folder. Anything else => the cosmos download path."""
+    ident = archive_id(url)
+    if ident is None:
+        return fetch(url, dest=dest)
+    meta = archive_meta(ident)
+    if meta is None:
+        raise ValueError(f"archive.org item unusable: {ident}")
+    return None, _record_remote(pathlib.Path(dest), ident, meta)
+
+
 def main() -> None:
     if len(sys.argv) < 2:
-        sys.exit("usage: python -m tui_taste.fetch <cosmos-url> ...")
+        sys.exit("usage: python -m tui_taste.fetch <cosmos-or-archive-url> ...")
     for url in sys.argv[1:]:
-        path, new = fetch(url)
-        print(path, "" if new else "(already exists)")
+        path, new = ingest(url)
+        print(path or archive_id(url), "" if new else "(already exists)")
 
 
 if __name__ == "__main__":
