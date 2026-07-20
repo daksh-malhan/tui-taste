@@ -29,11 +29,11 @@ bands and command buttons, straight from the reference imagery.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import random
 import re
+import threading
 import time
 import webbrowser
 from collections import Counter
@@ -42,7 +42,7 @@ from datetime import date
 from rich.markup import escape
 from rich.style import Style
 from rich.text import Text
-from textual import events
+from textual import events, work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -51,6 +51,7 @@ from textual.widgets import Input, Static
 
 from .collage import Collage, add_collage, remove_collage
 from .config import SUPPORTED_EXTS
+from .fetch import import_search, is_remote, load_links
 
 # --- palette: mono paper-ivory phosphor on pure black (the DEC-VT paper-white
 # CRT look). One hue; hierarchy is brightness only. PRIME is the command/accent
@@ -81,7 +82,8 @@ def _chips(*labels: str) -> tuple[str, int]:
     return markup, width
 
 
-FOOTER_FULL, FOOTER_FULL_W = _chips("OPEN", "NEW", "DEL", "LS", "RAND", "HELP", "QUIT")
+FOOTER_FULL, FOOTER_FULL_W = _chips("OPEN", "NEW", "DEL", "ARCH", "LS", "RAND",
+                                    "HELP", "QUIT")
 FOOTER_SHORT, _ = _chips("OPEN", "NEW", "LS", "?", "QUIT")
 
 # responsive breakpoints (see LandingScreen._fit)
@@ -102,6 +104,8 @@ ORBIT_STEP = 0.015     # radians of phase per tick (outer ring ≈ 52 s / orbit)
 SPIN_YAW = 0.12        # camera radians per a/d keypress (spin the plane)
 SPIN_PITCH = 0.12      # camera radians per w/s keypress (tilt toward edge-on)
 FLY_HINT = "w/s tilt · a/d spin · q back"
+ARCH_ROWS = 20         # default `arch` survey size
+ARCH_MAX_ROWS = 100    # cap: one command should never queue a thousand fetches
 # collision probe order for moving planets: same row first, sliding sideways,
 # then adjacent rows — deterministic, so motion stays continuous frame to frame
 _PROBES = [(dr, dc) for dr in (0, 1, -1, 2, -2)
@@ -126,6 +130,8 @@ HELP_KEYS = f"""\
   [{PRIME}]open <name>[/]   dock a collective (orbital body)
   [{PRIME}]new <name>[/]    commission a new one
   [{PRIME}]del <name>[/]    decommission (keeps images)
+  [{PRIME}]arch <q>[/]      survey archive.org into a new collective
+  [{PRIME}]arch <q> -n N[/] …with N results (default 20, max 100)
   [{PRIME}]ls[/]            list orbital bodies
   [{PRIME}]rand[/]          jump to a random one
   [{PRIME}]help[/] / [{PRIME}]?[/]      this screen
@@ -134,28 +140,44 @@ HELP_KEYS = f"""\
 [{DIM}]tab[/] autocompletes a name · [{DIM}]↵[/] executes · [{DIM}]esc[/] clears
 
 [{PRIME}]inside a collective[/]
-  [{PRIME}]r[/] rescan · [{PRIME}]w[/] add cosmos link · click image → card · [{PRIME}]q[/] undock"""
+  [{PRIME}]r[/] rescan · [{PRIME}]w[/] add link (cosmos / archive.org) · click image → card · [{PRIME}]q[/] undock"""
 
 
 def _count_images(folder: str) -> int:
+    """Objects in a collective: local image files plus remote registry entries.
+    An archive.org collective has no files at all, so counting the folder alone
+    would report every survey as empty."""
     try:
-        return sum(1 for f in os.listdir(folder)
-                   if os.path.splitext(f)[1].lower() in SUPPORTED_EXTS)
+        n = sum(1 for f in os.listdir(folder)
+                if os.path.splitext(f)[1].lower() in SUPPORTED_EXTS)
     except OSError:
         return 0
+    return n + _count_remote(folder)
+
+
+def _count_remote(folder: str) -> int:
+    """Remote registry entries — items with no file in the folder (see fetch)."""
+    return sum(1 for e in load_links(folder).values() if is_remote(e))
 
 
 def _fleet_stats(collages: list[Collage]) -> dict:
     """One pass over every collective: image mtimes/sizes plus merged links.json.
     Everything time-based derives from mtime — when the image was ACQUIRED — not
     the artwork date scraped into links.json. Unreadable folders / malformed json
-    contribute nothing; never fatal (matches `_count_images`)."""
+    contribute nothing; never fatal (matches `_count_images`).
+
+    Remote items have no file in the folder, so they carry no mtime and no local
+    byte size. They count toward OBJECTS and feed the author/tag leaders, but sit
+    out the time series, STORAGE and LAST DOWNLINK.
+    ponytail: give them a real acquisition time by stamping the links.json entry
+    at ingest, then they can join the timeline like any local file."""
     now = time.time()
     today = date.today()
     cur_month = today.year * 12 + today.month
     files: list[tuple[float, int, str, str]] = []  # (mtime, size, collective, stem)
     meta: dict[str, dict] = {}
     sizes: dict[str, int] = {}
+    remotes: list[dict] = []
     for col in collages:
         try:
             names = os.listdir(col.folder)
@@ -173,13 +195,9 @@ def _fleet_stats(collages: list[Collage]) -> dict:
             files.append((st.st_mtime, st.st_size, col.name, stem))
             total += st.st_size
         sizes[col.name] = total
-        try:
-            with open(os.path.join(col.folder, "links.json"), encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                meta.update({k: v for k, v in data.items() if isinstance(v, dict)})
-        except (OSError, ValueError):
-            pass
+        links = {k: v for k, v in load_links(col.folder).items() if isinstance(v, dict)}
+        meta.update(links)
+        remotes += [v for v in links.values() if is_remote(v)]
     files.sort(reverse=True)
 
     monthly, weekly, recent30 = [0] * 12, [0] * 16, 0
@@ -197,8 +215,8 @@ def _fleet_stats(collages: list[Collage]) -> dict:
     authors: Counter[str] = Counter()
     tags: Counter[str] = Counter()
     linked = 0
-    for _, _, _, stem in files:
-        m = meta.get(stem)
+    # a remote entry IS its own metadata — it is linked by definition
+    for m in [meta.get(stem) for _, _, _, stem in files] + remotes:
         if not m:
             continue
         linked += 1
@@ -215,8 +233,10 @@ def _fleet_stats(collages: list[Collage]) -> dict:
                   "meta": meta.get(stem)}
     recent = [((meta.get(stem) or {}).get("author") or stem[:8], coll, mt)
               for mt, _, coll, stem in files[:30]]
+    objects = len(files) + len(remotes)
     return {"files": files, "meta": meta, "monthly": monthly, "weekly": weekly,
-            "coverage": linked / len(files) if files else 0.0,
+            "coverage": linked / objects if objects else 0.0,
+            "objects": objects,  # local files + remote registry entries
             "recent30": recent30, "sizes": sizes, "authors": authors,
             "tags": tags, "latest": latest, "recent": recent}
 
@@ -659,6 +679,12 @@ class LandingScreen(Screen):
         self._phase = 0.0  # orbital time (radians) — advanced by the deck timer
         self._pitch = 0.0  # camera tilt; 0 = top-down plot
         self._yaw = 0.0    # camera spin around the galaxy axis
+        # `arch` survey tokens: a survey is a long chain of blocking urlopen
+        # calls, so it must be abandonable (superseded, or app shutting down).
+        # _arch_gen is app-thread only (staleness of the *result*); the worker
+        # polls _arch_stop, an immutable Event handed to it pre-dispatch.
+        self._arch_gen = 0
+        self._arch_stop: threading.Event | None = None
 
     # --- layout -----------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -792,7 +818,7 @@ class LandingScreen(Screen):
         lowest-first when the terminal is short. PWR alone stays flavor."""
         cols = self.app.collages
         stats = self._fleet()
-        total = len(stats["files"])
+        total = stats["objects"]  # must agree with the registry's per-body counts
         user = cols[-1].name if cols else "unregistered"
         uplink = "READ-ONLY" if self.app.read_only else "LIVE"
         act = stats["recent30"] / total if total else 0.0
@@ -903,6 +929,8 @@ class LandingScreen(Screen):
             self._create(arg)
         elif cmd in ("del", "rm"):
             self._delete(arg)
+        elif cmd in ("arch", "a"):
+            self._arch(arg)
         elif cmd == "ls":
             self._refresh()  # nav registry is always shown; just re-render
         elif cmd == "rand":
@@ -932,37 +960,121 @@ class LandingScreen(Screen):
             self.app.notify(f"no orbital body named {name!r}", severity="error")
 
     # --- NEW: fixed order — validate, folder, manifest, register, show ----------
-    def _create(self, name: str) -> None:
+    def _make_collage(self, name: str) -> str | None:
+        """Validate then create in fixed order — folder, manifest entry, in-app
+        registration. Returns the absolute folder, or None after notifying why
+        not. Shared by `new` and `arch` so both keep the same ordering."""
         app = self.app
-        if app.read_only:
-            app.notify("read-only mode — no new collectives", severity="warning")
-            return
         if not name or any(c.name == name for c in app.collages):
             app.notify("blank or duplicate name", severity="error")
-            return
+            return None
         # path-traversal guard: name becomes a folder under collectives_data/, so it
         # must be a plain identifier — no separators, no dot-segments, no drive junk.
         if not re.fullmatch(r"[\w -]+", name) or name in (".", ".."):
             app.notify("name must be letters, numbers, spaces, - or _",
                        severity="error")
-            return
+            return None
         base = os.path.dirname(self.manifest_path)
         rel = os.path.join("collectives_data", name)
         try:  # folder BEFORE manifest: a manifest entry never points at a failed dir
             os.makedirs(os.path.join(base, rel), exist_ok=True)
         except OSError as e:
             app.notify(f"could not create folder: {e}", severity="error")
-            return
+            return None
         res = add_collage(self.manifest_path, name, rel)
         if res == "malformed":
             app.notify("manifest is malformed — fix or remove it", severity="error")
-            return
+            return None
         if res is False:
             app.notify("duplicate name", severity="error")
+            return None
+        folder = os.path.join(base, rel)
+        app.register_collage(Collage(name, folder))
+        return folder
+
+    def _create(self, name: str) -> None:
+        app = self.app
+        if app.read_only:
+            app.notify("read-only mode — no new collectives", severity="warning")
             return
-        app.register_collage(Collage(name, os.path.join(base, rel)))
+        if self._make_collage(name) is None:
+            return
         if app.show_collage(name):
             app.pop_screen()
+
+    # --- ARCH: survey archive.org into a brand-new collective -------------------
+    def _arch(self, arg: str) -> None:
+        """`arch QUERY [-n N]` — make a collective named for the query, then import
+        N archive.org hits into its links.json on a worker. The deck stays up:
+        the import is network-bound, so it reports back instead of blocking.
+
+        The count needs the explicit `-n` marker: numeric queries are the norm on
+        archive.org (`arch apollo 11`, `arch sputnik 1`), so a bare trailing digit
+        is part of the query, not a row count."""
+        app = self.app
+        if app.read_only:
+            app.notify("read-only mode — no surveys", severity="warning")
+            return
+        parts = arg.split()
+        rows = ARCH_ROWS
+        if len(parts) > 2 and parts[-2] == "-n" and parts[-1].isdigit():
+            rows = max(1, min(int(parts.pop()), ARCH_MAX_ROWS))
+            parts.pop()  # the -n marker
+        query = " ".join(parts)
+        # the query doubles as a folder name, so strip it to the _make_collage
+        # charset first; the unsanitized query is what actually gets searched.
+        name = re.sub(r"\s+", " ", re.sub(r"[^\w -]+", " ", query)).strip()
+        if not name:
+            app.notify("arch <query> [n] — query required", severity="error")
+            return
+        folder = self._make_collage(name)
+        if folder is None:
+            return
+        app.notify(f"surveying archive.org for {name!r}…")
+        self._refresh()
+        self._arch_gen += 1
+        if self._arch_stop is not None:
+            self._arch_stop.set()  # supersede any survey already running
+        self._arch_stop = threading.Event()
+        # Both stop signals are grabbed here, on the app thread, and passed in by
+        # value: a worker must not reach back through `self` for live state (it
+        # would be reading an app-thread field off-thread). Mirrors how _gen is
+        # snapshotted pre-dispatch everywhere else.
+        self._import(name, query, rows, folder, self._arch_gen,
+                     app.shutting_down, self._arch_stop)
+
+    @work(thread=True, group="arch")
+    def _import(self, name: str, query: str, rows: int, folder: str, gen: int,
+                stop, superseded) -> None:
+        """Worker: network + links.json writes only, no app state touched.
+
+        `should_stop` is polled between items — a superseded survey or a closing
+        app must not hold the process open, since this is otherwise a long chain
+        of blocking urlopen calls that Textual waits on at shutdown."""
+        try:
+            added = import_search(query, rows, folder,
+                                  should_stop=lambda: stop.is_set() or superseded.is_set())
+        except Exception as e:  # a dead network never takes the deck down
+            self.app.call_from_thread(self.app.notify, f"survey failed: {e}",
+                                      severity="error")
+            return
+        self.app.call_from_thread(self._import_done, name, added, gen)
+
+    def _import_done(self, name: str, added: int, gen: int) -> None:
+        app = self.app
+        if gen != self._arch_gen or not any(c.name == name for c in app.collages):
+            return  # stale: superseded, or decommissioned mid-survey
+        if added == 0:
+            # an empty collective is litter — undo the folder-then-manifest order
+            remove_collage(self.manifest_path, name)
+            app.unregister_collage(name)
+            app.notify(f"{name}: nothing usable found — collective discarded",
+                       severity="warning")
+        else:
+            app.notify(f"{name}: {added} item{'' if added == 1 else 's'} acquired"
+                       f" — type `open {name}`")
+        if self.is_mounted:
+            self._refresh()
 
     # --- DELETE: manifest entry first, then forget it in-app. Folder + images
     # stay on disk (non-destructive — delete just unlists the collective).

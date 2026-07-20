@@ -63,3 +63,11 @@ class Blob:
     w_frac: float = 0.0  # persisted % of term width => rescales proportionally on resize
     link: str = ""  # clickable target (cosmos source / cdn url); "" => not clickable
     meta_text: str = ""  # lowercased scraped text (title/author/tags/desc) for search
+    # Remote items live in the raster cache, not beside a links.json, so their
+    # registry entry rides on the blob. None => local file (meta via meta_for).
+    meta: dict | None = None
+
+    @property
+    def kind(self) -> str:
+        """"image" or "video" — video blobs paint a play badge and animate in the card."""
+        return (self.meta or {}).get("kind", "image")

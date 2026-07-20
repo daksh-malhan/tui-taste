@@ -24,7 +24,8 @@ classifiers = [
     "Topic :: Terminals",
     "Topic :: Multimedia :: Graphics",
 ]
-dependencies = ["textual>=0.80", "pillow>=10"]
+# imageio-ffmpeg: frame decoding for archive.org video items (card playback)
+dependencies = ["textual>=0.80", "pillow>=10", "imageio-ffmpeg>=0.5"]
 
 [project.urls]
 Homepage = "https://github.com/daksh-malhan/tui-taste"

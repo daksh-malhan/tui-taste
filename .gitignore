@@ -16,3 +16,4 @@ images_backup_*/
 .claude/settings.local.json
 collages.json
 Screenshot *.png
+.claude/worktrees/
