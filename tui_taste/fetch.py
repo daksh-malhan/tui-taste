@@ -75,7 +75,10 @@ def _needs_enrich(entry) -> str | None:
     not retried every launch (a fresh `w` still re-records it)."""
     if isinstance(entry, str):
         return entry  # legacy url-only
-    if isinstance(entry, dict) and not entry.get("author") and not entry.get("enrich_failed"):
+    if not isinstance(entry, dict) or entry.get("kind"):
+        return None  # a remote (archive.org) entry: the cosmos scraper would find
+                     # no author and overwrite it with an enrich_failed stub
+    if not entry.get("author") and not entry.get("enrich_failed"):
         return entry.get("url")
     return None
 

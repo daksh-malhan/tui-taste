@@ -187,3 +187,14 @@ def test_import_skips_bad_items_and_counts(tmp_path, monkeypatch):
     links = json.loads((tmp_path / "links.json").read_text())
     assert set(links) == {"one", "three"}  # keyed by the searched identifier
     assert links["three"]["kind"] == "video"
+
+
+def test_enrich_leaves_archive_entries_alone(tmp_path, monkeypatch):
+    """The cosmos scraper finds no ImageObject on an archive.org page; without a
+    guard `enrich` would replace the whole mapped entry with an failure stub."""
+    entry = {"url": "https://archive.org/details/an-item", "kind": "image",
+             "src": "s", "poster": "p", "source": "archive.org", "author": ""}
+    (tmp_path / "links.json").write_text(json.dumps({"an-item": entry}))
+    monkeypatch.setattr(F, "_get", lambda *a, **k: pytest.fail("should not fetch"))
+    assert F.enrich(tmp_path) == 0
+    assert json.loads((tmp_path / "links.json").read_text())["an-item"] == entry
