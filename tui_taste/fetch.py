@@ -316,7 +316,7 @@ def archive_meta(identifier: str) -> dict | None:
         log.warning("archive item has no usable %s file: %s", kind, identifier)
         return None
     ident = urllib.parse.quote(identifier)
-    return {
+    entry = {
         "url": f"https://archive.org/details/{ident}",
         "kind": kind,
         "src": f"https://archive.org/download/{ident}/"
@@ -328,6 +328,19 @@ def archive_meta(identifier: str) -> dict | None:
         "date": _joined(md.get("date"))[:10],
         "source": "archive.org",
     }
+    # real source dimensions so the card reports the item, not the cached raster.
+    # archive.org lists these per file on most (not all) image/video derivatives.
+    w, h = _int_or_none(picked.get("width")), _int_or_none(picked.get("height"))
+    if w and h:
+        entry["w"], entry["h"] = w, h
+    return entry
+
+
+def _int_or_none(v) -> int | None:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def _record_remote(folder: pathlib.Path, ident: str, meta: dict) -> bool:

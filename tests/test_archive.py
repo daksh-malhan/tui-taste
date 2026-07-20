@@ -163,6 +163,25 @@ def test_video_item_classified_and_picks_mp4(monkeypatch):
     assert m["tags"] == "newsreel;history"
 
 
+def test_records_real_dimensions_when_archive_lists_them(monkeypatch):
+    """The card shows the item's true resolution, not the cached raster's, when
+    archive.org exposes per-file width/height."""
+    doc = {"metadata": {"identifier": "big", "mediatype": "image"},
+           "files": [{"name": "art.jpg", "format": "JPEG", "size": "40000",
+                      "width": "1280", "height": "1024"}]}
+    monkeypatch.setattr(F, "http_get", _stub({"metadata/": doc}))
+    m = F.archive_meta("big")
+    assert (m["w"], m["h"]) == (1280, 1024)
+
+
+def test_omits_dimensions_when_archive_does_not_list_them(monkeypatch):
+    """No w/h keys rather than zeros — the card then falls back to the raster
+    header, which is still a valid aspect source."""
+    monkeypatch.setattr(F, "http_get", _stub({"metadata/": META_IMAGE}))
+    m = F.archive_meta("sample-image")
+    assert "w" not in m and "h" not in m
+
+
 def test_malformed_json_returns_none(monkeypatch):
     monkeypatch.setattr(F, "http_get", _stub({"metadata/": b"<html>nope"}))
     assert F.archive_meta("bad") is None

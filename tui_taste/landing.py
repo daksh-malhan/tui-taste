@@ -33,6 +33,7 @@ import math
 import os
 import random
 import re
+import threading
 import time
 import webbrowser
 from collections import Counter
@@ -163,13 +164,20 @@ def _fleet_stats(collages: list[Collage]) -> dict:
     """One pass over every collective: image mtimes/sizes plus merged links.json.
     Everything time-based derives from mtime — when the image was ACQUIRED — not
     the artwork date scraped into links.json. Unreadable folders / malformed json
-    contribute nothing; never fatal (matches `_count_images`)."""
+    contribute nothing; never fatal (matches `_count_images`).
+
+    Remote items have no file in the folder, so they carry no mtime and no local
+    byte size. They count toward OBJECTS and feed the author/tag leaders, but sit
+    out the time series, STORAGE and LAST DOWNLINK.
+    ponytail: give them a real acquisition time by stamping the links.json entry
+    at ingest, then they can join the timeline like any local file."""
     now = time.time()
     today = date.today()
     cur_month = today.year * 12 + today.month
     files: list[tuple[float, int, str, str]] = []  # (mtime, size, collective, stem)
     meta: dict[str, dict] = {}
     sizes: dict[str, int] = {}
+    remotes: list[dict] = []
     for col in collages:
         try:
             names = os.listdir(col.folder)
@@ -187,8 +195,9 @@ def _fleet_stats(collages: list[Collage]) -> dict:
             files.append((st.st_mtime, st.st_size, col.name, stem))
             total += st.st_size
         sizes[col.name] = total
-        meta.update({k: v for k, v in load_links(col.folder).items()
-                     if isinstance(v, dict)})
+        links = {k: v for k, v in load_links(col.folder).items() if isinstance(v, dict)}
+        meta.update(links)
+        remotes += [v for v in links.values() if is_remote(v)]
     files.sort(reverse=True)
 
     monthly, weekly, recent30 = [0] * 12, [0] * 16, 0
@@ -206,8 +215,8 @@ def _fleet_stats(collages: list[Collage]) -> dict:
     authors: Counter[str] = Counter()
     tags: Counter[str] = Counter()
     linked = 0
-    for _, _, _, stem in files:
-        m = meta.get(stem)
+    # a remote entry IS its own metadata — it is linked by definition
+    for m in [meta.get(stem) for _, _, _, stem in files] + remotes:
         if not m:
             continue
         linked += 1
@@ -224,8 +233,10 @@ def _fleet_stats(collages: list[Collage]) -> dict:
                   "meta": meta.get(stem)}
     recent = [((meta.get(stem) or {}).get("author") or stem[:8], coll, mt)
               for mt, _, coll, stem in files[:30]]
+    objects = len(files) + len(remotes)
     return {"files": files, "meta": meta, "monthly": monthly, "weekly": weekly,
-            "coverage": linked / len(files) if files else 0.0,
+            "coverage": linked / objects if objects else 0.0,
+            "objects": objects,  # local files + remote registry entries
             "recent30": recent30, "sizes": sizes, "authors": authors,
             "tags": tags, "latest": latest, "recent": recent}
 
@@ -670,7 +681,10 @@ class LandingScreen(Screen):
         self._yaw = 0.0    # camera spin around the galaxy axis
         # `arch` survey tokens: a survey is a long chain of blocking urlopen
         # calls, so it must be abandonable (superseded, or app shutting down).
+        # _arch_gen is app-thread only (staleness of the *result*); the worker
+        # polls _arch_stop, an immutable Event handed to it pre-dispatch.
         self._arch_gen = 0
+        self._arch_stop: threading.Event | None = None
 
     # --- layout -----------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -804,7 +818,7 @@ class LandingScreen(Screen):
         lowest-first when the terminal is short. PWR alone stays flavor."""
         cols = self.app.collages
         stats = self._fleet()
-        total = len(stats["files"])
+        total = stats["objects"]  # must agree with the registry's per-body counts
         user = cols[-1].name if cols else "unregistered"
         uplink = "READ-ONLY" if self.app.read_only else "LIVE"
         act = stats["recent30"] / total if total else 0.0
@@ -1018,24 +1032,28 @@ class LandingScreen(Screen):
             return
         app.notify(f"surveying archive.org for {name!r}…")
         self._refresh()
-        self._arch_gen += 1  # supersede any survey already running
-        # the shutdown flag is grabbed here, on the app thread — a worker must not
-        # go through the `self.app` property to reach it
-        self._import(name, query, rows, folder, self._arch_gen, app.shutting_down)
-
-    def _survey_cancelled(self, gen: int, stop) -> bool:
-        """Polled by the import worker between items. A superseded survey or a
-        closing app must not hold the process open — the worker is otherwise a
-        long chain of blocking urlopen calls that Textual waits on at shutdown."""
-        return gen != self._arch_gen or stop.is_set()
+        self._arch_gen += 1
+        if self._arch_stop is not None:
+            self._arch_stop.set()  # supersede any survey already running
+        self._arch_stop = threading.Event()
+        # Both stop signals are grabbed here, on the app thread, and passed in by
+        # value: a worker must not reach back through `self` for live state (it
+        # would be reading an app-thread field off-thread). Mirrors how _gen is
+        # snapshotted pre-dispatch everywhere else.
+        self._import(name, query, rows, folder, self._arch_gen,
+                     app.shutting_down, self._arch_stop)
 
     @work(thread=True, group="arch")
     def _import(self, name: str, query: str, rows: int, folder: str, gen: int,
-                stop) -> None:
-        """Worker: network + links.json writes only, no app state touched."""
+                stop, superseded) -> None:
+        """Worker: network + links.json writes only, no app state touched.
+
+        `should_stop` is polled between items — a superseded survey or a closing
+        app must not hold the process open, since this is otherwise a long chain
+        of blocking urlopen calls that Textual waits on at shutdown."""
         try:
             added = import_search(query, rows, folder,
-                                  should_stop=lambda: self._survey_cancelled(gen, stop))
+                                  should_stop=lambda: stop.is_set() or superseded.is_set())
         except Exception as e:  # a dead network never takes the deck down
             self.app.call_from_thread(self.app.notify, f"survey failed: {e}",
                                       severity="error")
